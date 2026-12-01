@@ -25073,7 +25073,24 @@ MUSIC_LANGUAGES = {
     'ko': '한국어', 'en': '영어', 'ja': '일본어', 'zh': '중국어',
     'instrumental': '연주곡', 'mixed': '혼합 언어', 'other': '기타 언어', 'unknown': '미확인',
 }
-MUSIC_DAILY_WEIGHTS = (25, 20, 15, 15, 10, 10, 5)
+# V2 기록 표시용 배점은 그대로 보존. V3 배점은 선정 시점에 함께 저장한다.
+MUSIC_DAILY_WEIGHTS_V2 = (25, 20, 15, 15, 10, 10, 5)
+MUSIC_DAILY_LABELS = (
+    '전체 인기도', '좋아요 비율', '장르 균형', '언어 균형', '장르 내 인기도',
+    '미추천곡 발굴', '미추천 기간', '채널 다양성', '최근 추가', '서버 별점', '서버 선호도',
+)
+MUSIC_DAILY_WEIGHTS = (20, 20, 10, 5, 10, 10, 7, 3, 5, 6, 4)
+MUSIC_DAILY_PROFILES = {
+    '균형 추천': MUSIC_DAILY_WEIGHTS,
+    '숨은 명곡 발굴': (14, 20, 10, 5, 10, 14, 7, 3, 7, 6, 4),
+    '인기 명곡 추천': (26, 20, 10, 5, 10, 6, 7, 3, 3, 6, 4),
+}
+MUSIC_DAILY_WEEKDAYS = ('균형 추천', '숨은 명곡 발굴', '인기 명곡 추천',
+                        '균형 추천', '숨은 명곡 발굴', '인기 명곡 추천', '균형 추천')
+MUSIC_PREFERRED_CHANCE = 0.70
+# 기존 분류 키를 사용하므로 AI 재분류나 새 API 요청이 필요 없다.
+MUSIC_PREFERENCE_GENRES = {k: ('팝송' if k == 'pop' else v)
+                           for k, v in MUSIC_GENRES.items() if k != 'unknown'}
 MUSIC_CLASS_VERSION = 1
 
 
@@ -25145,8 +25162,10 @@ class MusicService:
         self.class_retry_at = 0
         self.state = read_json(self.state_path, {'songs': {}, 'daily': {}, 'next_id': 1,
                                                 'quota': {}, 'posted': {}})
-        for k, v in [('songs', {}), ('daily', {}), ('next_id', 1), ('quota', {}), ('posted', {})]:
+        for k, v in [('songs', {}), ('daily', {}), ('next_id', 1), ('quota', {}), ('posted', {}), ('genre_preferences', {})]:
             self.state.setdefault(k, v)
+        if not isinstance(self.state['genre_preferences'], dict):
+            self.state['genre_preferences'] = {}
         self.cache = read_json(self.cache_path, {})
         if self.cache.get('playlist') != self.playlist:
             self.cache = {}
@@ -25315,16 +25334,50 @@ class MusicService:
         if not self.songs():
             raise MusicError('추천 가능한 영상이 없어. 재생목록 공개 범위 또는 API 상태를 확인해 줘.')
 
-    def recommend(self, exclude=None):
-        ids = [v for v in self.songs() if v != exclude]
-        if not ids:
-            ids = list(self.songs())
-        return random.choice(ids)
+    def preferred_genres(self, user_id):
+        stored = self.state['genre_preferences'].get(str(user_id), [])
+        if not isinstance(stored, list):
+            return []
+        return list(dict.fromkeys(g for g in stored if isinstance(g, str) and g in MUSIC_PREFERENCE_GENRES))
 
-    def expose(self, vid):
+    def set_preferred_genres(self, user_id, genres):
+        uid = str(user_id)
+        selected = list(dict.fromkeys(g for g in genres if g in MUSIC_PREFERENCE_GENRES))
+        if selected:
+            self.state['genre_preferences'][uid] = selected
+        else:
+            self.state['genre_preferences'].pop(uid, None)
+        self.save()
+
+    def recommend(self, exclude=None, *, user_id=None):
+        songs = self.songs()
+        ids = [v for v in songs if v != exclude] or list(songs)
+        if not ids:
+            raise MusicError('추천 가능한 노래가 없어.')
+        preferences = set(self.preferred_genres(user_id)) if user_id is not None else set()
+        if not preferences:
+            return random.choice(ids)
+        preferred = {}
+        other = []
+        for vid in ids:
+            genre, _ = self.classification(vid, songs[vid])
+            if genre in preferences:
+                preferred.setdefault(genre, []).append(vid)
+            else:
+                other.append(vid)
+        # 선호군 70%, 나머지 30%. 선호군 내부에서는 장르를 먼저 균등 추첨한다.
+        # 후보군이 비어 있으면 가능한 쪽으로 자동 전환한다.
+        if preferred and (not other or random.random() < MUSIC_PREFERRED_CHANCE):
+            return random.choice(random.choice(list(preferred.values())))
+        return random.choice(other or ids)
+
+    def expose(self, vid, *, personal=False):
         stats = self.stats(vid)
         stats['exposure'] += 1
         stats['last_exposure'] = now_iso()
+        # 이전 통합 노출 기록은 그대로 두고, 신규 일반 추천 노출만 별도 집계한다.
+        if personal:
+            stats['personal_exposure'] = stats.get('personal_exposure', 0) + 1
         self.save()
 
     def classification(self, vid, song):
@@ -25441,15 +25494,30 @@ class MusicService:
             expected = target * (sum(shown.values()) + 1)
             return max(0., min(1., .5 + (expected - shown[label]) / (2 * max(1., expected))))
         group_views = defaultdict(list)
+        all_views, all_daily_views = [], []
+        view_values, daily_view_values = {}, {}
         valid_rates = []
         for vid, song in songs.items():
             g, _ = classes[vid]
             views, likes = song.get('views'), song.get('likes')
-            if g != 'unknown' and isinstance(views, int) and views >= 0:
-                group_views[g].append(math.log1p(views))
+            if isinstance(views, int) and views >= 0:
+                value = math.log1p(views)
+                view_values[vid] = value
+                all_views.append(value)
+                if g != 'unknown':
+                    group_views[g].append(value)
+                published = ts(song.get('published'))
+                if 0 < published <= now:
+                    # 최소 7일로 보정해 갓 공개된 영상의 일평균 급등을 완화한다.
+                    age_days = max(7., (now - published) / 86400)
+                    value_per_day = math.log1p(views / age_days)
+                    daily_view_values[vid] = value_per_day
+                    all_daily_views.append(value_per_day)
             if isinstance(views, int) and views >= 100 and isinstance(likes, int) and likes >= 0:
                 valid_rates.append(min(1., likes / views))
         for values in group_views.values(): values.sort()
+        all_views.sort()
+        all_daily_views.sort()
         valid_rates.sort()
         prior = valid_rates[len(valid_rates)//2] if valid_rates else .03
         # 작은 표본의 과도한 좋아요 비율을 보정하고 전체 목록 내 백분위로 비교.
@@ -25468,60 +25536,80 @@ class MusicService:
             song = songs[vid]
             g, l = classes[vid]
             local = self.state['songs'].get(vid, {})
-            # 장르 15 + 언어 10. 활동이 전혀 없어도 유튜브/이력으로 선정 가능.
-            diversity = .6*balance(g, genre_total, recent_genre) + .4*balance(l, lang_total, recent_lang)
-            discovery = 1 / (1 + math.log1p(max(0, local.get('exposure', 0))))
+            cumulative = percentile(all_views, view_values.get(vid))
+            per_day = percentile(all_daily_views, daily_view_values[vid]) if vid in daily_view_values else cumulative
+            overall = .7*cumulative + .3*per_day
             approval = percentile(rate_values, rates[vid])
-            last = ts(local.get('last_exposure'))
-            if vid in last_daily:
-                last = max(last, datetime.fromisoformat(last_daily[vid]).replace(tzinfo=MUSIC_KST).timestamp())
-            rest = max(0., min(1., (now - last) / (30*86400))) if last else 1.
-            channel_ok = float(bool(song.get('channel_id')) and song['channel_id'] not in recent_channels)
-            history_score = (10*rest + 5*channel_ok) / 15
-            views = song.get('views')
+            genre_balance = balance(g, genre_total, recent_genre)
+            language_balance = balance(l, lang_total, recent_lang)
             values = group_views.get(g, [])
-            relative = percentile(values, math.log1p(views) if isinstance(views, int) and views >= 0 else None)
-            # 적은 곡으로 이루어진 장르의 순위를 과신하지 않는다.
-            popularity = .5 + (relative - .5) * len(values)/(len(values)+10)
+            # 미분류는 전체 인기도로 대체하고, 작은 장르는 전체 순위 쪽으로 보정.
+            if not values or vid not in view_values:
+                popularity = overall
+            else:
+                relative = percentile(values, view_values[vid])
+                confidence = len(values)/(len(values)+10)
+                popularity = confidence*relative + (1-confidence)*overall
+            # 일반 추천 노출에 대한 감점은 완만하게 적용한다.
+            discovery = 1 / (1 + max(0, local.get('personal_exposure', 0))/10)
+            # 오늘의 노래 선정 이력은 별도 계산. 90일 재선정 제외와 180일 회복.
+            last = datetime.fromisoformat(last_daily[vid]).replace(tzinfo=MUSIC_KST).timestamp() if vid in last_daily else None
+            rest = max(0., min(1., (today-last)/(180*86400))) if last is not None else 1.
+            channel = song.get('channel_id')
+            channel_score = float(channel not in recent_channels) if channel else .5
             added = ts(song.get('added'))
             freshness = max(0., 1 - max(0., now-added)/(90*86400)) if added else .5
             stars = [(r['stars'] - 1)/4 for r in local.get('reviews', {}).values()]
             up, down = count_votes(local.get('votes', {}))
             rating = (5*.5+sum(stars))/(5+len(stars))
-            feedback = (rating + (up+3)/(up+down+6))/2
-            return (diversity, discovery, approval, history_score, popularity, freshness, feedback)
+            feedback = (up+3)/(up+down+6)
+            return (overall, approval, genre_balance, language_balance, popularity,
+                    discovery, rest, channel_score, freshness, rating, feedback)
+        profile = MUSIC_DAILY_WEEKDAYS[datetime.fromisoformat(date).weekday()]
+        weights = MUSIC_DAILY_PROFILES[profile]
         scores = {v: factors(v) for v in candidates}
-        def score(v): return sum(w*f for w,f in zip(MUSIC_DAILY_WEIGHTS, scores[v]))
+        def score(v): return sum(w*f for w,f in zip(weights, scores[v]))
         # 동점만 날짜별 고정 해시로 분산. 확률 추첨은 아니다.
         vid = max(candidates, key=lambda v: (score(v), hashlib.sha256(f'{date}:{v}'.encode()).hexdigest()))
         g, l = classes[vid]
         result = {'vid': vid, 'score': round(score(vid), 2), 'factors': list(scores[vid]),
-                  'version': 2, 'genre': g, 'language': l, 'channel_id': songs[vid].get('channel_id', '')}
+                  'version': 3, 'weights': list(weights), 'profile': profile,
+                  'genre': g, 'language': l, 'channel_id': songs[vid].get('channel_id', '')}
         self.state['daily'][date] = result
         self.save()
         return result
 
     def daily_reason(self, pick):
+        if pick.get('version') == 3:
+            weights = pick['weights']
+            parts = [f'{label} {w*f:.1f}/{w}' for label,w,f in zip(MUSIC_DAILY_LABELS, weights, pick['factors'])]
+            genre = MUSIC_GENRES.get(pick.get('genre'), '미분류')
+            language = MUSIC_LANGUAGES.get(pick.get('language'), '미확인')
+            return (f"선정 유형: **{pick['profile']}**\n"
+                    f'장르: {genre} · 언어: {language} (메타데이터 기반 추정)\n'
+                    + '\n'.join(' · '.join(parts[i:i+2]) for i in range(0, len(parts), 2))
+                    + f"\n**종합 {pick['score']:.1f}/100**")
         if pick.get('version') != 2:
             a,b,c,d,e = pick['factors']
             return (f"별점 {35*a:.1f}/35 · 선호도 {25*b:.1f}/25 · 발견 {20*c:.1f}/20\n"
                     f"미추천 기간 {15*d:.1f}/15 · 다양성 {5*e:.1f}/5\n"
                     f"**종합 {pick['score']:.1f}/100** (이전 선정 방식)")
         labels = ('장르·언어 균형', '미추천 발굴', '좋아요 비율', '추천 이력·채널', '장르 내 인기도', '최근 추가', '서버 평가')
-        parts = [f'{label} {w*f:.1f}/{w}' for label,w,f in zip(labels,MUSIC_DAILY_WEIGHTS,pick['factors'])]
+        parts = [f'{label} {w*f:.1f}/{w}' for label,w,f in zip(labels,MUSIC_DAILY_WEIGHTS_V2,pick['factors'])]
         genre = MUSIC_GENRES.get(pick.get('genre'), '미분류')
         language = MUSIC_LANGUAGES.get(pick.get('language'), '미확인')
         return (f'장르: {genre} · 언어: {language} (메타데이터 기반 추정)\n'
                 + ' · '.join(parts[:3]) + '\n' + ' · '.join(parts[3:5]) + '\n'
                 + ' · '.join(parts[5:]) + f"\n**종합 {pick['score']:.1f}/100**")
 
-    def card(self, vid, daily=None):
+    def card(self, vid, daily=None, *, user_id=None):
         s = self.song(vid)
         local = self.stats(vid)
         up, down = count_votes(local['votes'])
         ratings = [r['stars'] for r in local['reviews'].values()]
         avg = f'{sum(ratings)/len(ratings):.2f} / 5' if ratings else '아직 평가 없음'
-        embed = discord.Embed(title='🎵 오늘의 노래' if daily else '🎵 랜덤 추천곡',
+        preferences = self.preferred_genres(user_id) if user_id is not None else []
+        embed = discord.Embed(title='🎵 오늘의 노래' if daily else ('🎵 개인화 추천곡' if preferences else '🎵 랜덤 추천곡'),
                               description=f"**[{safe(s['title'], 220)}]({self.link(vid)})**\n{safe(s['channel'])}",
                               color=0xF1C40F if daily else COLOR)
         if s['image']:
@@ -25534,6 +25622,11 @@ class MusicService:
         embed.add_field(name='서버 추천 표시', value=f"{local['exposure']:,}회")
         if daily:
             embed.add_field(name='선정 기준', value=self.daily_reason(daily), inline=False)
+        else:
+            genre, language = self.classification(vid, s)
+            embed.add_field(name='장르 · 언어 (추정)', value=f'{MUSIC_GENRES.get(genre, "미분류")} · {MUSIC_LANGUAGES.get(language, "미확인")}', inline=False)
+            if preferences:
+                embed.add_field(name='추천 유형', value='선호 장르 추천' if genre in preferences else '다른 장르 발굴', inline=False)
         embed.set_footer(text='YouTube 데이터는 캐시 기준 · 서버 반응은 조회 시점 기준')
         return embed
 
@@ -25629,10 +25722,10 @@ class MusicButton(discord.ui.DynamicItem[discord.ui.Button],
                 if self.daily:
                     raise MusicError('오늘의 노래는 변경할 수 없어.')
                 svc.cooldown(interaction.user, 'recommend', 4)
-                vid = svc.recommend(self.vid)
-                # A new card avoids changing the meaning of the old card for other users.
-                await interaction.response.send_message(embed=svc.card(vid), view=svc.card_view(vid), allowed_mentions=NO_MENTIONS)
-                svc.expose(vid)
+                vid = svc.recommend(self.vid, user_id=interaction.user.id)
+                # 버튼을 누른 사람의 취향을 적용하고 기존 카드는 수정하지 않는다.
+                await interaction.response.send_message(embed=svc.card(vid, user_id=interaction.user.id), view=svc.card_view(vid), allowed_mentions=NO_MENTIONS)
+                svc.expose(vid, personal=True)
         except Exception as exc:
             await error_reply(interaction, exc)
 
@@ -25985,15 +26078,62 @@ def install_music(bot,guild,data_dir='/data'):
     svc=MusicService(bot,guild,data_dir)
     bot.music_service=svc
 
-    @bot.tree.command(name='노래추천',description='랜덤 추천곡을 받아요.',guild=guild)
+    @bot.tree.command(name='장르저장',description='선호 장르를 추가하고 개인화 추천에 반영해요.',guild=guild)
+    @app_commands.choices(장르명=[app_commands.Choice(name=v,value=k) for k,v in MUSIC_PREFERENCE_GENRES.items()])
+    async def genre_save_command(i: discord.Interaction, 장르명: str):
+        try:
+            if 장르명 not in MUSIC_PREFERENCE_GENRES:
+                raise MusicError('목록에 있는 장르를 선택해 줘.')
+            genres = svc.preferred_genres(i.user.id)
+            if 장르명 in genres:
+                await i.response.send_message('이미 저장한 장르야.', ephemeral=True)
+                return
+            svc.set_preferred_genres(i.user.id, genres + [장르명])
+            await i.response.send_message(f'🎵 **{MUSIC_PREFERENCE_GENRES[장르명]}** 장르를 저장했어! /노래추천에 반영할게.', ephemeral=True)
+        except Exception as exc:
+            await error_reply(i,exc)
+
+    @bot.tree.command(name='장르삭제',description='저장한 선호 장르 하나를 삭제해요.',guild=guild)
+    @app_commands.choices(장르명=[app_commands.Choice(name=v,value=k) for k,v in MUSIC_PREFERENCE_GENRES.items()])
+    async def genre_delete_command(i: discord.Interaction, 장르명: str):
+        try:
+            genres = svc.preferred_genres(i.user.id)
+            if 장르명 not in genres:
+                raise MusicError('저장하지 않은 장르야.')
+            svc.set_preferred_genres(i.user.id, [g for g in genres if g != 장르명])
+            await i.response.send_message(f'**{MUSIC_PREFERENCE_GENRES[장르명]}** 장르를 삭제했어.', ephemeral=True)
+        except Exception as exc:
+            await error_reply(i,exc)
+
+    @bot.tree.command(name='장르목록',description='내 선호 장르와 추천 비율을 확인해요.',guild=guild)
+    async def genre_list_command(i: discord.Interaction):
+        try:
+            genres = svc.preferred_genres(i.user.id)
+            if not genres:
+                await i.response.send_message('저장된 장르가 없어. 현재는 전체 랜덤 추천이야. /장르저장으로 추가할 수 있어!', ephemeral=True)
+                return
+            names = ', '.join(MUSIC_PREFERENCE_GENRES[g] for g in genres)
+            await i.response.send_message(f'🎵 **내 선호 장르**\n{names}\n\n선호 장르 {MUSIC_PREFERRED_CHANCE:.0%} · 그 외 장르 {1-MUSIC_PREFERRED_CHANCE:.0%}\n후보가 없는 장르는 건너뛰고 가능한 곡을 추천해.', ephemeral=True)
+        except Exception as exc:
+            await error_reply(i,exc)
+
+    @bot.tree.command(name='장르초기화',description='내 선호 장르를 모두 초기화해요.',guild=guild)
+    async def genre_reset_command(i: discord.Interaction):
+        try:
+            svc.set_preferred_genres(i.user.id, [])
+            await i.response.send_message('선호 장르를 모두 초기화했어. 이제 전체 랜덤 추천이야!', ephemeral=True)
+        except Exception as exc:
+            await error_reply(i,exc)
+
+    @bot.tree.command(name='노래추천',description='선호 장르를 반영한 추천곡을 받아요.',guild=guild)
     async def recommend_command(i: discord.Interaction):
         await i.response.defer(thinking=True)
         try:
             svc.cooldown(i.user,'recommend',4)
             await svc.ensure()
-            vid=svc.recommend()
-            await i.followup.send(embed=svc.card(vid),view=svc.card_view(vid),allowed_mentions=NO_MENTIONS)
-            svc.expose(vid)
+            vid=svc.recommend(user_id=i.user.id)
+            await i.followup.send(embed=svc.card(vid,user_id=i.user.id),view=svc.card_view(vid),allowed_mentions=NO_MENTIONS)
+            svc.expose(vid, personal=True)
         except Exception as exc:
             await error_reply(i,exc)
 
