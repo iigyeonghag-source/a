@@ -26552,7 +26552,7 @@ def _sec_diff(diff):
     return {key: clean(value) for key, value in diff}
 
 
-_SEC_CHANNEL_ACTIONS = {'channel_delete', 'channel_update', 'overwrite_create', 'overwrite_update', 'overwrite_delete', 'thread_delete', 'thread_update'}
+_SEC_CHANNEL_ACTIONS = {'channel_delete', 'channel_update', 'overwrite_create', 'overwrite_update', 'overwrite_delete'}
 _SEC_RISK_ACTIONS = {'kick', 'ban', 'role_delete', 'role_update', 'member_role_update', 'bot_add', 'guild_update', 'webhook_create', 'webhook_update', 'webhook_delete'}
 
 
@@ -26562,6 +26562,9 @@ async def _security_audit(entry):
         return
     _sec_seen_audits.append(entry.id)
     action = entry.action.name
+    # 스레드 생성/수정/삭제 등은 보안 감시 및 비상 잠금 집계에서 제외.
+    if action.startswith('thread_'):
+        return
     if action not in _SEC_CHANNEL_ACTIONS | _SEC_RISK_ACTIONS:
         return
     uid, label = _sec_actor(entry)
@@ -26578,7 +26581,7 @@ async def _security_audit(entry):
                       {'audit_id': str(entry.id), 'before': before, 'after': after, 'target_id': target_id, 'actor_id': uid})
     # 푸리나 계정의 파괴적 동작이 60초 동안 3회 이상이면 로컬 비상잠금.
     # 티켓의 예정된 자동 삭제도 카운트될 수 있으므로 자동 처벌은 하지 않음.
-    if uid == SECURITY_BOT_ID and action in {'channel_delete','thread_delete','kick','ban','role_delete'}:
+    if uid == SECURITY_BOT_ID and action in {'channel_delete','kick','ban','role_delete'}:
         now = datetime.now(timezone.utc)
         _sec_recent_actions.append(now)
         while _sec_recent_actions and (now - _sec_recent_actions[0]).total_seconds() > 60:
