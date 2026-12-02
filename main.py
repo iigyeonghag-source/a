@@ -26257,8 +26257,10 @@ from collections import defaultdict as _sec_defaultdict, deque as _sec_deque
 
 SECURITY_OWNER_ID = 938023009246142525
 SECURITY_BOT_ID = 1508758890165309440
-SECURITY_CHANNEL_IDS = frozenset({1510693532208464052, 1520309389364428830,
-                                  1510695415262089548, 1510898835956699167})
+SECURITY_CONTROL_CHANNEL_IDS = frozenset({1510693532208464052, 1520309389364428830,
+                                          1510695415262089548, 1510898835956699167})
+# 스피끼 로그 채널은 DM 감시 대상에만 추가 (기존 삭제 명령 범위 유지).
+SECURITY_CHANNEL_IDS = SECURITY_CONTROL_CHANNEL_IDS | {1577598281801007145}
 SECURITY_ROLE_IDS = frozenset({
     1511299191090053131, 1510684594620338297, 1511770089504899372,
     1510684404929003590, 1518280714804662402, 1510695225432215587,
@@ -27190,7 +27192,7 @@ async def _security_ready_event():
                 _sec_log.exception('보안 기록 초기화 실패')
         if issues:
             await _sec_dm('⚠️ 푸리나 보안 설정 점검', '\n'.join(issues))
-        print('[보안 V10] 감시 채널 4개 / REST + 실시간 감사 로그 / 전용 삭제 사전 기록')
+        print(f'[보안 V10] 감시 채널 {len(SECURITY_CHANNEL_IDS)}개 / REST + 실시간 감사 로그 / 전용 삭제 사전 기록')
 
 
 @bot.listen('on_disconnect')
@@ -27363,7 +27365,7 @@ async def security_control_access(interaction: discord.Interaction, 유저: disc
 async def security_control_delete(interaction: discord.Interaction, 채널: discord.TextChannel, 메시지: str, 사유: str):
     if interaction.guild_id != GUILD_ID or not _sec_control_allowed(interaction.user.id) or (_sec_is_locked() and interaction.user.id != SECURITY_OWNER_ID):
         return await interaction.response.send_message('보호삭제 권한이 없어.', ephemeral=True)
-    if 채널.id not in SECURITY_CHANNEL_IDS:
+    if 채널.id not in SECURITY_CONTROL_CHANNEL_IDS:
         return await interaction.response.send_message('지정된 4개 보호 채널에서만 사용할 수 있어.', ephemeral=True)
     if not 사유.strip() or len(사유) > 500:
         return await interaction.response.send_message('삭제 사유를 1~500자로 입력해 줘.', ephemeral=True)
@@ -27430,7 +27432,7 @@ async def security_control_check(interaction: discord.Interaction):
     db = _sec_control_db()
     allowed = [r[0] for r in db.execute('SELECT user_id FROM controlled_delete_users ORDER BY user_id')]
     lines.append('전용 명령 허용 유저: ' + (', '.join(f'{getattr(guild.get_member(int(uid)), "display_name", "이름 미확보")} ({uid})' for uid in allowed) if allowed else '소유자만'))
-    for cid in sorted(SECURITY_CHANNEL_IDS):
+    for cid in sorted(SECURITY_CONTROL_CHANNEL_IDS):
         channel = guild.get_channel(cid)
         lines.append(f'\n**#{getattr(channel, "name", "채널 없음")} ({cid})**')
         if channel is None: continue
