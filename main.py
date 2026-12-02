@@ -26259,6 +26259,11 @@ SECURITY_OWNER_ID = 938023009246142525
 SECURITY_BOT_ID = 1508758890165309440
 SECURITY_CHANNEL_IDS = frozenset({1510693532208464052, 1520309389364428830,
                                   1510695415262089548, 1510898835956699167})
+SECURITY_ROLE_IDS = frozenset({
+    1511299191090053131, 1510684594620338297, 1511770089504899372,
+    1510684404929003590, 1518280714804662402, 1510695225432215587,
+    1510908274151788604, 1510684137667821629, 1523293763903033466,
+})
 SECURITY_RETENTION_DAYS = 30
 SECURITY_HISTORY_LIMIT = 500  # 시작 시 각 채널에서 복구할 최근 메시지 최대 수
 SECURITY_DB = Path(DATA_DIR) / 'furina_security.sqlite3'
@@ -26338,8 +26343,19 @@ def _sec_get(message_id, cached=None):
     return json.loads(row[0]) if row else None
 
 
+def _sec_chunks(text, limit=3800):
+    # 긴 보고서는 파일 대신 여러 DM 임베드로 나눈다. 원문 생략 없음.
+    while len(text) > limit:
+        cut = text.rfind('\n', 0, limit + 1)
+        if cut < limit // 2:
+            cut = limit
+        yield text[:cut]
+        text = text[cut:]
+    yield text or '(내용 없음)'
+
+
 async def _sec_dm(title, summary, details=None):
-    # 본문 전체는 파일로, 핵심 정보는 DM 임베드로 제공. 멘션 호출 차단.
+    # 구조화 데이터는 내부 DB에만 보관. DM에는 읽을 수 있는 본문만 전송.
     body = summary + ('\n\n' + json.dumps(details, ensure_ascii=False, indent=2, default=str) if details is not None else '')
     try:
         db = _sec_open()
@@ -26350,13 +26366,11 @@ async def _sec_dm(title, summary, details=None):
         _sec_log.exception('보안 로그 저장 실패')
     try:
         user = bot.get_user(SECURITY_OWNER_ID) or await bot.fetch_user(SECURITY_OWNER_ID)
-        embed = discord.Embed(title=title[:256], description=summary[:3900], color=discord.Color.red(), timestamp=datetime.now(timezone.utc))
-        if details is not None or len(summary) > 3900:
-            # Discord 파일 제한을 넘는 극단적 일괄 삭제는 여러 DM으로 분할.
-            await user.send(embed=embed, allowed_mentions=_sec_allowed_mentions)
-            for idx, start in enumerate(range(0, len(body), 1_000_000), 1):
-                await user.send(file=discord.File(BytesIO(body[start:start+1_000_000].encode('utf-8')), filename=f'security_report_{idx}.txt'), allowed_mentions=_sec_allowed_mentions)
-        else:
+        parts = list(_sec_chunks(summary))
+        for i, part in enumerate(parts, 1):
+            heading = title if len(parts) == 1 else f'{title} ({i}/{len(parts)})'
+            embed = discord.Embed(title=heading[:256], description=part,
+                                  color=discord.Color.red(), timestamp=datetime.now(timezone.utc))
             await user.send(embed=embed, allowed_mentions=_sec_allowed_mentions)
         return True
     except discord.HTTPException as exc:
@@ -26369,8 +26383,16 @@ def _sec_time(dt):
 
 
 def _sec_actor(entry):
-    uid = getattr(entry, 'user_id', None) or getattr(entry.user, 'id', None)
-    return uid, (f'{entry.user or "알 수 없음"} (ID: {uid})' if uid else '확인 불가')
+    user = getattr(entry, 'user', None)
+    uid = getattr(entry, 'user_id', None) or getattr(user, 'id', None)
+    if uid is None:
+        return None, '실행자 정보 없음'
+    member = entry.guild.get_member(uid)
+    user = member or user or bot.get_user(uid)
+    name = getattr(user, 'name', None) or '이름 미확보'
+    display = getattr(user, 'display_name', name)
+    label = f'{display} ({name})' if display != name else name
+    return uid, f'{label} (유저 ID: {uid})'
 
 
 async def _sec_audit_snapshot(guild):
@@ -26509,21 +26531,50 @@ async def _security_delete_loop():
         records = event['records']
         channel_name = getattr(channel, 'name', None) or next((r['snapshot']['channel_name'] for r in records if r['snapshot']), '?')
         if confident:
-            actor = candidates[0]['label'] + ' [감사 로그 기반 추정]'
+            actor = candidates[0]['label']
+            evidence = '감사 로그와 삭제 건수·채널·작성자 일치 (개별 메시지 연결은 미확정)'
         elif candidates:
-            actor = '확정 불가 / 후보: ' + ', '.join(dict.fromkeys(c['label'] for c in candidates))
+            actor = '특정 불가'
+            evidence = '감사 로그 후보: ' + ', '.join(dict.fromkeys(c['label'] for c in candidates)) + ' / 기록을 하나로 연결할 수 없음'
         else:
-            actor = '확인 불가 (작성자 직접 삭제·감사 로그 지연·권한 부족 등)'
+            actor = '미확인'
+            evidence = '삭제 실행자 기록 없음. 작성자가 직접 삭제했거나 감사 로그가 지연·누락되었을 수 있음.'
         preview = []
-        for record in records[:8]:
+        for index, record in enumerate(records, 1):
             snap = record['snapshot']
+            lines = [f'**삭제 메시지 {index}**', f'메시지 ID: `{record["id"]}`']
             if snap:
-                txt = snap.get('content') or ' '.join(str(e.get('title','')) + ' ' + str(e.get('description','')) for e in snap.get('embeds', [])) or '(텍스트 없음)'
-                preview.append(f"ID `{record['id']}` / {snap['author']} ({snap['author_id']})\n{txt[:240]}")
+                lines.append(f'작성자: {snap["author"]} (유저 ID: {snap["author_id"]})')
+                try:
+                    lines.append(f'작성 시간: {_sec_time(datetime.fromisoformat(snap["created_at"]))}')
+                except (ValueError, KeyError, TypeError):
+                    pass
+                if snap.get('content'):
+                    lines.append('**원문:**\n' + snap['content'])
+                for j, embed in enumerate(snap.get('embeds', []), 1):
+                    lines.append(f'**임베드 {j}:**')
+                    for key, label in [('title','제목'), ('description','본문'), ('url','링크')]:
+                        if embed.get(key): lines.append(f'{label}: {embed[key]}')
+                    if embed.get('author', {}).get('name'):
+                        lines.append('작성자 표시: ' + embed['author']['name'])
+                    for field in embed.get('fields', []):
+                        lines.append(f'{field.get("name", "항목")}: {field.get("value", "")}')
+                    if embed.get('footer', {}).get('text'):
+                        lines.append('하단 문구: ' + embed['footer']['text'])
+                    for key, label in [('image','이미지'), ('thumbnail','썸네일')]:
+                        if embed.get(key, {}).get('url'):
+                            lines.append(f'{label}: {embed[key]["url"]}')
+                for attachment in snap.get('attachments', []):
+                    lines.append(f'첨부파일: {attachment["name"]} ({attachment["size"]}바이트, 첨부파일 ID: {attachment["id"]})')
+                if not (snap.get('content') or snap.get('embeds') or snap.get('attachments')):
+                    lines.append('원문: 저장된 텍스트·임베드·첨부 정보 없음')
             else:
-                preview.append(f"ID `{record['id']}` / 원문 미확보")
-        summary = (f'**채널:** #{channel_name} (`{event["channel"]}`)\n**삭제자:** {actor}\n'
-                   f'**감지 시간:** {_sec_time(event["time"])}\n**삭제 수:** {len(records)}\n\n' + '\n\n'.join(preview))
+                lines.append('원문 및 작성자: 삭제 전에 확보하지 못함')
+            preview.append('\n'.join(lines))
+        summary = (f'**행위:** {"메시지 일괄 삭제" if event["bulk"] else "메시지 삭제"}\n'
+                   f'**채널:** #{channel_name} (채널 ID: {event["channel"]})\n**삭제자:** {actor}\n'
+                   f'**판별 근거:** {evidence}\n**삭제 감지 시각:** {_sec_time(event["time"])}\n'
+                   f'**삭제 수:** {len(records)}개\n\n' + '\n\n'.join(preview))
         await _sec_dm('🚨 보호 채널 메시지 삭제 감지', summary,
                       {'records': records, 'audit_candidates': candidates, 'detected_at': event['time'].isoformat(), 'attribution': 'estimated' if confident else 'unknown'})
 
@@ -26547,13 +26598,144 @@ def _sec_diff(diff):
         if isinstance(value, discord.Permissions):
             return value.value
         if hasattr(value, 'id'):
-            return {'id': str(value.id), 'name': str(value)}
+            return {'id': str(value.id), 'name': getattr(value, 'name', None) or '이름 미확보'}
         return str(value)
     return {key: clean(value) for key, value in diff}
 
 
 _SEC_CHANNEL_ACTIONS = {'channel_delete', 'channel_update', 'overwrite_create', 'overwrite_update', 'overwrite_delete'}
 _SEC_RISK_ACTIONS = {'kick', 'ban', 'role_delete', 'role_update', 'member_role_update', 'bot_add', 'guild_update', 'webhook_create', 'webhook_update', 'webhook_delete'}
+
+
+_SEC_ACTION_NAMES = {
+    'channel_delete': '채널 삭제', 'channel_update': '채널 설정 변경',
+    'overwrite_create': '채널 개별 권한 추가', 'overwrite_update': '채널 개별 권한 변경',
+    'overwrite_delete': '채널 개별 권한 삭제', 'kick': '멤버 추방', 'ban': '멤버 차단',
+    'role_delete': '역할 삭제', 'role_update': '역할 수정', 'member_role_update': '멤버 역할 변경',
+    'bot_add': '봇 추가', 'guild_update': '서버 설정 변경', 'webhook_create': '웹후크 생성',
+    'webhook_update': '웹후크 수정', 'webhook_delete': '웹후크 삭제',
+}
+_SEC_FIELD_NAMES = {
+    'name':'이름', 'topic':'채널 주제', 'position':'정렬 위치', 'type':'유형',
+    'category':'카테고리', 'category_id':'카테고리', 'parent_id':'상위 채널',
+    'nsfw':'연령 제한', 'slowmode_delay':'슬로우 모드(초)', 'rate_limit_per_user':'슬로우 모드(초)',
+    'bitrate':'음성 비트레이트', 'user_limit':'음성 채널 인원 제한',
+    'rtc_region':'음성 서버 지역', 'video_quality_mode':'영상 품질 모드',
+    'default_auto_archive_duration':'기본 자동 보관 시간(분)',
+    'default_thread_slowmode_delay':'기본 스레드 슬로우 모드(초)',
+    'default_sort_order':'기본 정렬 순서', 'default_forum_layout':'포럼 표시 방식',
+    'available_tags':'사용 가능한 태그', 'default_reaction_emoji':'기본 반응 이모지',
+    'permissions':'역할 권한', 'overwrites':'채널 개별 권한', 'permission_overwrites':'채널 개별 권한',
+    'allow':'허용 권한', 'deny':'거부 권한', 'roles':'역할', 'colour':'역할 색상', 'color':'역할 색상',
+    'hoist':'역할 별도 표시', 'mentionable':'역할 멘션 허용', 'managed':'연동 관리 역할',
+    'icon':'아이콘', 'avatar':'프로필 이미지', 'channel':'채널', 'channel_id':'채널 ID',
+    'owner':'소유자', 'description':'설명', 'verification_level':'인증 수준',
+    'explicit_content_filter':'미디어 콘텐츠 필터', 'default_notifications':'기본 알림 설정',
+    'afk_channel':'자리 비움 채널', 'afk_timeout':'자리 비움 시간(초)', 'system_channel':'시스템 채널',
+    'rules_channel':'규칙 채널', 'public_updates_channel':'커뮤니티 업데이트 채널',
+    'mfa_level':'2단계 인증 수준', 'premium_progress_bar_enabled':'부스트 진행률 표시',
+}
+_SEC_PERMISSION_NAMES = {
+    'administrator':'관리자', 'manage_guild':'서버 관리', 'manage_channels':'채널 관리',
+    'manage_roles':'역할 관리', 'manage_messages':'메시지 관리', 'view_audit_log':'감사 로그 보기',
+    'view_channel':'채널 보기', 'read_messages':'채널 보기', 'read_message_history':'메시지 기록 보기',
+    'send_messages':'메시지 보내기', 'kick_members':'멤버 추방', 'ban_members':'멤버 차단',
+    'moderate_members':'멤버 타임아웃', 'manage_webhooks':'웹후크 관리', 'mention_everyone':'전체 멘션',
+    'connect':'음성 연결', 'speak':'말하기', 'attach_files':'파일 첨부', 'embed_links':'링크 임베드',
+    'manage_threads':'스레드 관리', 'create_public_threads':'공개 스레드 생성',
+    'create_private_threads':'비공개 스레드 생성', 'send_messages_in_threads':'스레드 메시지 전송',
+    'add_reactions':'반응 추가', 'create_instant_invite':'초대 만들기', 'change_nickname':'닉네임 변경',
+    'manage_nicknames':'닉네임 관리', 'mute_members':'멤버 음소거', 'deafen_members':'멤버 듣기 차단',
+    'move_members':'멤버 이동', 'use_application_commands':'앱 명령어 사용',
+}
+
+
+def _sec_permission_text(value):
+    if isinstance(value, int) and not isinstance(value, bool):
+        return ', '.join(_SEC_PERMISSION_NAMES.get(k, k) for k, enabled in discord.Permissions(value) if enabled) or '없음'
+    return str(value)
+
+
+def _sec_human_value(key, value):
+    if value is None: return '없음'
+    if isinstance(value, bool): return '활성화' if value else '비활성화'
+    if key in {'permissions','allow','deny'} and isinstance(value, int):
+        return _sec_permission_text(value)
+    if isinstance(value, dict):
+        if 'name' in value and 'id' in value:
+            return str(value['name']) + f' (ID: {value["id"]})'
+        return '; '.join(f'{_SEC_FIELD_NAMES.get(k,k)}: {_sec_human_value(k,v)}' for k,v in value.items()) or '없음'
+    if isinstance(value, (list, tuple)):
+        return '; '.join(_sec_human_value(key,v) for v in value) or '없음'
+    if key == 'type':
+        return {'text':'텍스트 채널','voice':'음성 채널','category':'카테고리','news':'공지 채널','forum':'포럼','stage_voice':'스테이지 채널'}.get(str(value), str(value))
+    return str(value) if value != '' else '(빈 값)'
+
+
+def _sec_change_text(before, after):
+    missing = object()
+    lines = []
+    for key in dict.fromkeys([*before, *after]):
+        old, new = before.get(key, missing), after.get(key, missing)
+        if old == new: continue
+        label = _SEC_FIELD_NAMES.get(key, f'기타 설정 ({key})')
+        if old is missing:
+            lines.append(f'**{label}:** {_sec_human_value(key,new)} (추가/변경 후)')
+        elif new is missing:
+            lines.append(f'**{label}:** {_sec_human_value(key,old)} (삭제/변경 전)')
+        else:
+            lines.append(f'**{label}:**\n변경 전: {_sec_human_value(key,old)}\n변경 후: {_sec_human_value(key,new)}')
+    return '\n\n'.join(lines) or '감사 로그에 세부 변경값 없음'
+
+
+def _sec_target_text(entry, action, before, after):
+    target = entry.target
+    tid = getattr(target, 'id', None)
+    resolved = target
+    if action in _SEC_CHANNEL_ACTIONS:
+        kind = '채널'
+        if tid: resolved = entry.guild.get_channel(tid) or target
+    elif action in {'role_delete','role_update'}:
+        kind = '역할'
+        if tid: resolved = entry.guild.get_role(tid) or target
+    elif action in {'kick','ban','member_role_update','bot_add'}:
+        kind = '유저'
+        if tid: resolved = entry.guild.get_member(tid) or bot.get_user(tid) or target
+    elif action.startswith('webhook_'):
+        kind = '웹후크'
+    else:
+        kind = '서버'
+    name = after.get('name') or getattr(resolved,'name',None) or before.get('name') or '이름 미확보'
+    return f'{kind} 이름: {name}\n{kind} ID: `{tid}`' if tid else f'{kind} 이름: {name}\n{kind} ID: 미확보'
+
+
+_SEC_ROLE_ACTIONS = {'role_update', 'role_delete', 'member_role_update'}
+
+
+def _sec_role_changes(before, after):
+    # discord.py: before.roles에는 회수된 역할, after.roles에는 부여된 역할이 들어간다.
+    def monitored(diff):
+        return {int(r['id']): r for r in (diff.get('roles') or [])
+                if isinstance(r, dict) and str(r.get('id', '')).isdigit()
+                and int(r['id']) in SECURITY_ROLE_IDS}
+    old, new = monitored(before), monitored(after)
+    removed = [role for rid, role in old.items() if rid not in new]
+    added = [role for rid, role in new.items() if rid not in old]
+    return removed, added
+
+
+def _sec_role_report(action, uid, target_id, before, after):
+    if uid in {SECURITY_OWNER_ID, SECURITY_BOT_ID}:
+        return None
+    if action in {'role_update', 'role_delete'}:
+        return _sec_change_text(before, after) if target_id in SECURITY_ROLE_IDS else None
+    removed, added = _sec_role_changes(before, after)
+    lines = []
+    for label, roles in [('부여된 역할', added), ('회수된 역할', removed)]:
+        if roles:
+            lines.append(f'**{label}:**\n' + '\n'.join(
+                f'{r["name"]} (역할 ID: {r["id"]})' for r in roles))
+    return '\n\n'.join(lines) if lines else None
 
 
 @bot.listen('on_audit_log_entry_create')
@@ -26573,10 +26755,25 @@ async def _security_audit(entry):
     target_id = getattr(entry.target, 'id', None)
     target = entry.target
     before, after = _sec_diff(entry.before), _sec_diff(entry.after)
-    summary = (f'**행위:** {action}\n**실행자:** {label}\n**대상:** {target} (`{target_id}`)\n'
-               f'**감사 로그 시간:** {_sec_time(entry.created_at)}\n**사유:** {entry.reason or "기록 없음"}\n'
-               f'**이전:** {json.dumps(before, ensure_ascii=False)[:850]}\n**이후:** {json.dumps(after, ensure_ascii=False)[:850]}')
-    if action in _SEC_CHANNEL_ACTIONS or uid == SECURITY_BOT_ID or action in {'role_delete','role_update','member_role_update','bot_add','guild_update','webhook_create','webhook_update','webhook_delete'}:
+    role_report = _sec_role_report(action, uid, target_id, before, after) if action in _SEC_ROLE_ACTIONS else None
+    change_text = role_report if action in _SEC_ROLE_ACTIONS else _sec_change_text(before, after)
+    summary = (f'**행위:** {_SEC_ACTION_NAMES.get(action, "기타 보안 변경")}\n**실행자:** {label}\n'
+               f'**대상**\n{_sec_target_text(entry, action, before, after)}\n'
+               f'**변경 시각:** {_sec_time(entry.created_at)}\n**사유:** {entry.reason or "기록 없음"}\n\n'
+               f'**변경 내역**\n{change_text or "해당 없음"}')
+    if action.startswith('overwrite_'):
+        subject = getattr(entry, 'extra', None)
+        sid = getattr(subject, 'id', None)
+        if sid:
+            subject_name = getattr(subject, 'name', None) or '이름 미확보'
+            subject_kind = '역할' if isinstance(subject, discord.Role) or getattr(subject,'type',None) == 'role' else '유저' if isinstance(subject,(discord.Member,discord.User)) or getattr(subject,'type',None) == 'member' else '권한 대상'
+            summary += f'\n\n**권한 적용 대상:** {subject_name} ({subject_kind} ID: {sid})'
+
+    # 개별 역할 보고만 제한. 채널 권한 변경 감시 및 비상 잠금 집계는 그대로 유지.
+    should_report = (role_report is not None if action in _SEC_ROLE_ACTIONS else
+                     action in _SEC_CHANNEL_ACTIONS or uid == SECURITY_BOT_ID or
+                     action in {'bot_add','guild_update','webhook_create','webhook_update','webhook_delete'})
+    if should_report:
         await _sec_dm('🚨 서버 채널/보안 변경 감지', summary,
                       {'audit_id': str(entry.id), 'before': before, 'after': after, 'target_id': target_id, 'actor_id': uid})
     # 푸리나 계정의 파괴적 동작이 60초 동안 3회 이상이면 로컬 비상잠금.
@@ -26723,13 +26920,18 @@ async def security_status_command(interaction: discord.Interaction):
         return
     await interaction.response.defer(ephemeral=True)
     me = interaction.guild.me
-    lines = [f'비상 잠금: {_sec_is_locked()}', f'감사 로그 보기: {bool(me and me.guild_permissions.view_audit_log)}', f'감사 로그 기준점: {_sec_counts is not None}', f'기록 보존: {SECURITY_RETENTION_DAYS}일']
+    lines = [f'비상 잠금: {"활성화" if _sec_is_locked() else "해제"}', f'감사 로그 보기: {"가능" if me and me.guild_permissions.view_audit_log else "불가"}', f'감사 로그 기준점: {"확보" if _sec_counts is not None else "미확보"}', f'기록 보존: {SECURITY_RETENTION_DAYS}일']
     for cid in sorted(SECURITY_CHANNEL_IDS):
         channel = interaction.guild.get_channel(cid)
         perms = channel.permissions_for(me) if channel and me else None
-        lines.append(f'{cid}: {"접근 가능" if perms and perms.view_channel and perms.read_message_history else "권한 확인 필요"}')
+        lines.append(f'#{getattr(channel, "name", "이름 미확보")} (채널 ID: {cid}): {"접근 가능" if perms and perms.view_channel and perms.read_message_history else "권한 확인 필요"}')
+    lines.append(f'보호 역할: {len(SECURITY_ROLE_IDS)}개 (푸리나 자체 역할 변경 보고 제외)')
+    for rid in sorted(SECURITY_ROLE_IDS):
+        role = interaction.guild.get_role(rid)
+        lines.append(f'역할: {role.name if role else "찾을 수 없음"} (역할 ID: {rid})')
     sent = await _sec_dm('🛡️ 보안 DM 테스트', '\n'.join(lines))
-    await interaction.followup.send('\n'.join(lines) + f'\nDM 전송: {"성공" if sent else "실패"}', ephemeral=True)
+    for part in _sec_chunks('\n'.join(lines) + f'\nDM 전송: {"성공" if sent else "실패"}', limit=1900):
+        await interaction.followup.send(part, ephemeral=True, allowed_mentions=_sec_allowed_mentions)
 
 
 bot.run(TOKEN)
