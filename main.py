@@ -26275,6 +26275,7 @@ _sec_counts = None
 _sec_init_lock = asyncio.Lock()
 _sec_recent_actions = _sec_deque()
 _sec_seen_audits = _sec_deque(maxlen=2048)
+_sec_delete_audits = {}  # 실시간 삭제 감사 로그 (REST 조회와 별도)
 _sec_ready = False
 _sec_locked = False
 _sec_allowed_mentions = discord.AllowedMentions.none()
@@ -26423,7 +26424,7 @@ def _sec_find_command_hints(event, candidates, confident, guild, hints=None):
 
 def _sec_command_report(hints, candidates, confident, guild):
     if not hints:
-        return ('**명령어 실행자:** 확인 불가 (관련 공개 명령어 응답 또는 명시적 감사 사유 없음)'
+        return ('**명령어 실행자:** 확인 불가 (공개 응답/감사 사유에서 실행자 정보를 확보하지 못함)'
                 if any(c.get('actor_bot') for c in candidates) or not confident else '')
     ids = {h['user_id'] for h in hints}
     result = ['**명령어 실행자 후보:** ' + ('한 명' if len(ids) == 1 else f'{len(ids)}명 (서로 다른 후보, 특정 불가)')]
@@ -26484,10 +26485,47 @@ def _sec_snapshot(message):
         'channel_name': getattr(message.channel, 'name', '?'),
         'author_id': str(message.author.id), 'author': str(message.author),
         'author_bot': message.author.bot,
+        'webhook_id': str(message.webhook_id) if getattr(message, 'webhook_id', None) else None,
         'created_at': message.created_at.isoformat(), 'content': message.content,
         'embeds': [e.to_dict() for e in message.embeds],
         'attachments': [{'name': a.filename, 'size': a.size, 'id': str(a.id)} for a in message.attachments],
+        'components': [c.to_dict() for c in getattr(message, 'components', []) if hasattr(c, 'to_dict')],
+        'stickers': [{'name': st.name, 'id': str(st.id)} for st in getattr(message, 'stickers', [])],
     }
+
+
+def _sec_has_body(snap):
+    return bool(snap and any(snap.get(k) for k in ('content', 'embeds', 'attachments', 'components', 'stickers')))
+
+
+def _sec_component_text(value):
+    if isinstance(value, list):
+        return [t for item in value for t in _sec_component_text(item)]
+    if not isinstance(value, dict):
+        return []
+    out = [value[k] for k in ('content', 'label', 'description') if isinstance(value.get(k), str) and value[k]]
+    for k in ('components', 'accessory', 'items'):
+        out.extend(_sec_component_text(value.get(k)))
+    return out
+
+
+def _sec_read_saved(message_id):
+    row = _sec_open().execute('SELECT body FROM messages WHERE id=?', (str(message_id),)).fetchone()
+    return json.loads(row[0]) if row else None
+
+
+def _sec_preserve_body(latest, older):
+    if latest is None:
+        return older
+    if older and _sec_has_body(older) and not _sec_has_body(latest):
+        # 비어 있는 최신 캐시가 기존에 확보한 원문을 없애지 않게 함.
+        result = dict(latest)
+        for key in ('content', 'embeds', 'attachments', 'components', 'stickers'):
+            if key in older:
+                result[key] = older[key]
+        result['body_previous'] = True
+        return result
+    return latest
 
 
 def _sec_store(message):
@@ -26495,16 +26533,17 @@ def _sec_store(message):
         return
     db = _sec_open()
     stamp = message.created_at.timestamp()
+    snapshot = _sec_preserve_body(_sec_snapshot(message), _sec_read_saved(message.id))
     with db:
         db.execute('INSERT OR REPLACE INTO messages VALUES (?,?,?,?)',
-                   (str(message.id), str(message.channel.id), stamp, json.dumps(_sec_snapshot(message), ensure_ascii=False)))
+                   (str(message.id), str(message.channel.id), stamp, json.dumps(snapshot, ensure_ascii=False)))
 
 
 def _sec_get(message_id, cached=None):
+    saved = _sec_read_saved(message_id)
     if cached is not None and _sec_scope(cached):
-        return _sec_snapshot(cached)
-    row = _sec_open().execute('SELECT body FROM messages WHERE id=?', (str(message_id),)).fetchone()
-    return json.loads(row[0]) if row else None
+        return _sec_preserve_body(_sec_snapshot(cached), saved)
+    return saved
 
 
 def _sec_chunks(text, limit=3800):
@@ -26559,23 +26598,66 @@ def _sec_actor(entry):
     return uid, f'{label} (유저 ID: {uid})'
 
 
+def _sec_delete_entry(entry):
+    action = entry.action.name
+    if action not in {'message_delete', 'message_bulk_delete'}:
+        return None
+    extra = entry.extra
+    bulk = action == 'message_bulk_delete'
+    target_id = getattr(entry.target, 'id', None)
+    extra_channel = getattr(getattr(extra, 'channel', None), 'id', None)
+    channel_id = (target_id or extra_channel) if bulk else extra_channel
+    if channel_id not in SECURITY_CHANNEL_IDS:
+        return None
+    uid, label = _sec_actor(entry)
+    return {'count': int(getattr(extra, 'count', 1) or 1), 'channel': channel_id,
+            'author': None if bulk else target_id, 'bulk': bulk, 'actor': uid,
+            'label': label, 'time': entry.created_at,
+            'actor_bot': bool(getattr(entry.user, 'bot', False) or getattr(entry.guild.get_member(uid), 'bot', False)),
+            'reason': entry.reason}
+
+
+def _sec_merge_delete_audits(rest, live):
+    result = dict(rest)
+    for aid, info in live.items():
+        old = result.get(aid)
+        if old is None or info['count'] > old['count']:
+            result[aid] = dict(info)
+        elif info['count'] == old['count']:
+            result[aid] = dict(old, source='REST + 실시간')
+    return result
+
+
 async def _sec_audit_snapshot(guild):
-    # 단건 삭제 감사 로그는 대상 작성자 및 채널만, 일괄 삭제는 채널만 포함.
     result = {}
     for action in (discord.AuditLogAction.message_delete, discord.AuditLogAction.message_bulk_delete):
         async for entry in guild.audit_logs(limit=100, action=action):
-            extra = entry.extra
-            bulk = action == discord.AuditLogAction.message_bulk_delete
-            channel_id = getattr(entry.target if bulk else getattr(extra, 'channel', None), 'id', None)
-            if channel_id not in SECURITY_CHANNEL_IDS:
-                continue
-            uid, label = _sec_actor(entry)
-            result[entry.id] = {'count': int(getattr(extra, 'count', 1) or 1), 'channel': channel_id,
-                                'author': None if bulk else getattr(entry.target, 'id', None),
-                                'bulk': bulk, 'actor': uid, 'label': label, 'time': entry.created_at,
-                                'actor_bot': bool(getattr(entry.user, 'bot', False) or getattr(guild.get_member(uid), 'bot', False)),
-                                'reason': entry.reason}
+            info = _sec_delete_entry(entry)
+            if info is not None:
+                result[entry.id] = dict(info, source='REST')
     return result
+
+
+def _sec_live_snapshot():
+    cutoff = datetime.now(timezone.utc) - timedelta(minutes=5)
+    for aid, info in list(_sec_delete_audits.items()):
+        if info['received_at'] < cutoff:
+            _sec_delete_audits.pop(aid, None)
+    return dict(_sec_delete_audits)
+
+
+@bot.listen('on_audit_log_entry_create')
+async def _security_delete_audit_live(entry):
+    if entry.guild.id != GUILD_ID:
+        return
+    try:
+        info = _sec_delete_entry(entry)
+        if info is not None:
+            old = _sec_delete_audits.get(entry.id)
+            if old is None or info['count'] > old['count']:
+                _sec_delete_audits[entry.id] = dict(info, source='실시간 감사 로그', received_at=datetime.now(timezone.utc))
+    except Exception:
+        _sec_log.exception('실시간 삭제 감사 로그 처리 실패')
 
 
 @bot.listen('on_message')
@@ -26597,7 +26679,10 @@ async def _security_message_edit(payload):
     if payload.guild_id != GUILD_ID or payload.channel_id not in SECURITY_CHANNEL_IDS:
         return
     try:
-        # 기존 메시지의 마지막 버전을 갱신. 삭제와 경합하면 이전 버전은 보존됨.
+        # 수정 전 확보된 원문을 먼저 보존 (수정 직후 삭제되어 fetch 실패할 수 있음).
+        cached = getattr(payload, 'cached_message', None)
+        if cached is not None and not _sec_has_body(_sec_read_saved(payload.message_id)):
+            _sec_store(cached)
         channel = bot.get_channel(payload.channel_id)
         if channel is not None:
             message = await channel.fetch_message(payload.message_id)
@@ -26651,10 +26736,13 @@ def _sec_match(batch, current, previous):
         first = min(e['time'] for e in events)
         last = max(e['time'] for e in events)
         candidates = []
+        weak = []
+        webhook = any((r.get('snapshot') or {}).get('webhook_id') for e in events for r in e['records'])
         for aid, info in current.items():
             if info['channel'] != channel or info['bulk'] != bulk:
                 continue
-            if not bulk and author is not None and author != info['author']:
+            author_mismatch = not bulk and author is not None and author != info['author']
+            if author_mismatch and not (webhook or info['author'] is None):
                 continue
             if previous is not None and aid in previous:
                 delta = info['count'] - previous[aid]['count']
@@ -26665,12 +26753,17 @@ def _sec_match(batch, current, previous):
                 if not (first - timedelta(seconds=3) <= info['time'] <= last + timedelta(seconds=15)):
                     continue
                 delta = info['count']
-            candidates.append(dict(info, delta=delta, audit_id=aid))
+            candidate = dict(info, delta=delta, audit_id=aid, author_mismatch=author_mismatch)
+            (weak if author_mismatch else candidates).append(candidate)
+        # 작성자 불일치 후보는 참고용으로만 제공하며 소유자 예외나 확정에 사용하지 않음.
+        if not candidates:
+            candidates = weak
         actors = {c['actor'] for c in candidates}
         total = sum(c['delta'] for c in candidates)
         # 작성자 미상 단건/초기 기준점 미확보/다중 후보는 소유자라도 알림을 숨기지 않는다.
         matched = (previous is not None and len(actors) == 1 and None not in actors
-                   and total == n and (bulk or (author is not None and (channel, False, None) not in groups)))
+                   and total == n and not any(c['author_mismatch'] for c in candidates)
+                   and (bulk or (author is not None and (channel, False, None) not in groups)))
         for event in events:
             output.append((event, candidates, matched))
     return output
@@ -26705,7 +26798,7 @@ async def _security_delete_loop():
         try:
             if guild is None:
                 raise RuntimeError('서버 접근 불가')
-            current = await _sec_audit_snapshot(guild)
+            current = _sec_merge_delete_audits(await _sec_audit_snapshot(guild), _sec_live_snapshot())
             lookup_error = None
             # 조회 도중 들어온 이벤트도 함께 비교한다.
             batch.extend(_sec_pending)
@@ -26720,12 +26813,13 @@ async def _security_delete_loop():
             lookup_error = type(exc).__name__
             _sec_log.warning('삭제 감사 로그 재조회 실패: %s', exc)
             # 앞서 성공했던 조회의 후보도 보존한다.
-            matched = (_sec_match(batch, current, baseline) if current is not None
-                       else [(item, [], False) for item in batch])
+            partial = _sec_merge_delete_audits(current or {}, _sec_live_snapshot())
+            matched = [(item, cs, False) for item, cs, _ in _sec_match(batch, partial, baseline)]
     if current is not None:
         _sec_counts = current
     else:
-        _sec_counts = None
+        # REST 실패 시 기준점을 잃지 않되 실시간으로 이미 보고한 항목은 반영한다.
+        _sec_counts = _sec_merge_delete_audits(baseline or {}, _sec_live_snapshot()) if baseline is not None else None
     for event, candidates, confident in matched:
         if confident and candidates[0]['actor'] == SECURITY_OWNER_ID:
             continue
@@ -26734,12 +26828,14 @@ async def _security_delete_loop():
         channel_name = getattr(channel, 'name', None) or next((r['snapshot']['channel_name'] for r in records if r['snapshot']), '?')
         if confident:
             actor = candidates[0]['label']
-            evidence = '감사 로그와 삭제 건수·채널·작성자 일치 (개별 메시지 연결은 미확정)'
+            evidence = '감사 로그와 삭제 건수·채널·작성자 일치 (개별 메시지 연결은 미확정) / ' + ', '.join(sorted({c.get('source', '감사 로그') for c in candidates}))
         elif candidates:
             labels = list(dict.fromkeys(c['label'] for c in candidates))
             actor = ('후보: ' + labels[0]) if len(labels) == 1 else '복수 후보 (확정 불가)'
             evidence = ('감사 로그 후보: ' + ', '.join(labels) +
                         f' / 기록된 삭제 건수 변화: {sum(c["delta"] for c in candidates)}개. 개별 메시지와 일치 여부 미확정.')
+            if any(c.get('author_mismatch') for c in candidates):
+                evidence += ' 작성자 ID 불일치 또는 감사 로그 대상 없음: 채널 기준 참고 후보이며 삭제자로 단정할 수 없음.'
         else:
             actor = '확인 불가'
             if lookup_error is not None:
@@ -26749,7 +26845,8 @@ async def _security_delete_loop():
             elif not event['bulk'] and not records[0]['snapshot']:
                 evidence = '원본 작성자 정보 미확보 및 일치하는 감사 로그 없음.'
             else:
-                evidence = '재조회 후에도 일치하는 감사 로그 없음. 작성자의 직접 삭제 또는 기록 지연·누락 가능.'
+                evidence = ('REST 및 실시간 감사 로그에서 일치하는 삭제 기록 없음. '
+                            '디스코드가 삭제자 정보를 제공하지 않았거나 기록을 아직 반영하지 않았을 수 있음.')
         command_hints = _sec_find_command_hints(event, candidates, confident, guild)
         command_report = _sec_command_report(command_hints, candidates, confident, guild)
         preview = []
@@ -26757,11 +26854,19 @@ async def _security_delete_loop():
             snap = record['snapshot']
             lines = [f'**삭제 메시지 {index}**', f'메시지 ID: `{record["id"]}`']
             if snap:
-                lines.append(f'작성자: {snap["author"]} (유저 ID: {snap["author_id"]})')
+                if snap.get('webhook_id'):
+                    lines.append(f'작성자: {snap["author"]} (웹후크 ID: {snap["webhook_id"]})')
+                else:
+                    kind = '봇 ID' if snap.get('author_bot') else '유저 ID'
+                    if 'webhook_id' not in snap:
+                        kind = '작성자 ID (웹후크 여부 미확보)'
+                    lines.append(f'작성자: {snap["author"]} ({kind}: {snap["author_id"]})')
                 try:
                     lines.append(f'작성 시간: {_sec_time(datetime.fromisoformat(snap["created_at"]))}')
                 except (ValueError, KeyError, TypeError):
                     pass
+                if snap.get('body_previous'):
+                    lines.append('※ 마지막으로 내용이 확보된 버전입니다. 삭제 직전 내용과 다를 수 있습니다.')
                 if snap.get('content'):
                     lines.append('**원문:**\n' + snap['content'])
                 for j, embed in enumerate(snap.get('embeds', []), 1):
@@ -26779,8 +26884,12 @@ async def _security_delete_loop():
                             lines.append(f'{label}: {embed[key]["url"]}')
                 for attachment in snap.get('attachments', []):
                     lines.append(f'첨부파일: {attachment["name"]} ({attachment["size"]}바이트, 첨부파일 ID: {attachment["id"]})')
-                if not (snap.get('content') or snap.get('embeds') or snap.get('attachments')):
-                    lines.append('원문: 저장된 텍스트·임베드·첨부 정보 없음')
+                for text in _sec_component_text(snap.get('components', [])):
+                    lines.append('구성 요소: ' + text)
+                for sticker in snap.get('stickers', []):
+                    lines.append(f'스티커: {sticker["name"]} (스티커 ID: {sticker["id"]})')
+                if not _sec_has_body(snap):
+                    lines.append('원문: 확보 실패 (삭제 전에 내용이 기록되지 않았거나 Discord가 빈 내용을 제공함)')
             else:
                 lines.append('원문 및 작성자: 삭제 전에 확보하지 못함')
             preview.append('\n'.join(lines))
@@ -27068,14 +27177,15 @@ async def _security_ready_event():
                     if message.created_at < datetime.now(timezone.utc) - timedelta(days=SECURITY_RETENTION_DAYS):
                         break
                     # 실시간 수정 이벤트로 이미 확보된 최신 기록은 덮어쓰지 않는다.
-                    if _sec_get(message.id) is None:
+                    saved = _sec_read_saved(message.id)
+                    if not _sec_has_body(saved) or 'webhook_id' not in saved:
                         _sec_store(message)
             except Exception:
                 issues.append(f'{channel_id}: 기존 메시지 복구 실패')
                 _sec_log.exception('보안 기록 초기화 실패')
         if issues:
             await _sec_dm('⚠️ 푸리나 보안 설정 점검', '\n'.join(issues))
-        print('[보안] 감시 채널 4개 / 감사 로그 초기화 완료')
+        print('[보안 V9] 감시 채널 4개 / REST + 실시간 삭제 감사 로그 감시')
 
 
 @bot.listen('on_disconnect')
@@ -27084,6 +27194,7 @@ async def _security_disconnect():
     _sec_ready = False
     _sec_counts = None
     _sec_command_hints.clear()
+    _sec_delete_audits.clear()
 
 
 # 기존 명령어 체계는 유지. 비상 모드에서는 소유자만 새 명령 실행 가능.
@@ -27140,6 +27251,7 @@ async def security_status_command(interaction: discord.Interaction):
         channel = interaction.guild.get_channel(cid)
         perms = channel.permissions_for(me) if channel and me else None
         lines.append(f'#{getattr(channel, "name", "이름 미확보")} (채널 ID: {cid}): {"접근 가능" if perms and perms.view_channel and perms.read_message_history else "권한 확인 필요"}')
+    lines.append('삭제 감사 로그: REST + 실시간 이벤트')
     lines.append('공개 청소 명령어 단서 추적: 활성화 (보호 채널만)')
     lines.append(f'보호 역할: {len(SECURITY_ROLE_IDS)}개 (푸리나 자체 역할 변경 보고 제외)')
     for rid in sorted(SECURITY_ROLE_IDS):
