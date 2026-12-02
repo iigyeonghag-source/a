@@ -24243,6 +24243,13 @@ NEWBIE_ROLE_ID = 1551912492991643730
 NEWBIE_CHAT_CHANNEL_ID = 1551915421534265446
 NEWBIE_WELCOME_ROLE_ID = 1551912978868346890
 NEWBIE_ROLE_DURATION = timedelta(days=30)
+NEWBIE_GRADUATION_CHANNEL_ID = 1512642190302777415
+
+NEWBIE_GRADUATION_MESSAGES = [
+    "🎉 축하해! {member}, 어느새 우리 서버에 온 지 30일이 지났구나! 이제 뉴비 졸업이야! 앞으로도 즐겁게 지내자!",
+    "🎉 짜잔! {member}의 뉴비 졸업을 축하해! 벌써 30일이라니, 시간이 정말 빠르구나!",
+    "🎉 흠흠! {member}, 오늘부로 뉴비 졸업이야! 이 푸리나님이 너의 새로운 출발을 축하해 주도록 하지!"
+]
 
 NEWBIE_WELCOME_MESSAGES = [
     "{welcome_role} 흠흠! 새로운 사람이 도착했어! {member}, 이 푸리나님이 특별히 환영해 주도록 하지. 다들 멋지게 맞아주라고?",
@@ -24293,6 +24300,32 @@ async def on_member_join(member: discord.Member):
         print(f"[뉴비 시스템] 환영 메시지 전송 실패: {member} ({member.id}) - {e}")
 
 
+async def send_newbie_graduation_notice(member: discord.Member):
+    channel = member.guild.get_channel(NEWBIE_GRADUATION_CHANNEL_ID)
+    if channel is None:
+        print(f"[뉴비 시스템] 졸업 축하 채널을 찾을 수 없음: {NEWBIE_GRADUATION_CHANNEL_ID}")
+        return
+
+    embed = discord.Embed(
+        title="🎓 뉴비 졸업!",
+        description=random.choice(NEWBIE_GRADUATION_MESSAGES).format(member=member.mention),
+        color=discord.Color.gold()
+    )
+    embed.set_thumbnail(url=member.display_avatar.url)
+    embed.add_field(name="달성한 조건", value="🏷️ 서버 가입 후 30일 경과", inline=False)
+    embed.set_footer(
+        text=member.guild.name,
+        icon_url=member.guild.icon.url if member.guild.icon else None
+    )
+    try:
+        await channel.send(
+            embed=embed,
+            allowed_mentions=discord.AllowedMentions.none()
+        )
+    except discord.HTTPException as e:
+        print(f"[뉴비 시스템] 졸업 축하 메시지 전송 실패: {member} ({member.id}) - {e}")
+
+
 @tasks.loop(minutes=1)
 async def newbie_role_expiry_check():
     # 한국 시간 기준 매일 00:00에만 실제 검사한다.
@@ -24329,6 +24362,9 @@ async def newbie_role_expiry_check():
             print(f"[뉴비 시스템] 역할 제거 권한 없음: {member} ({member.id})")
         except discord.HTTPException as e:
             print(f"[뉴비 시스템] 역할 제거 실패: {member} ({member.id}) - {e}")
+        else:
+            # 자동 만료로 실제 역할 회수에 성공했을 때만 축하한다.
+            await send_newbie_graduation_notice(member)
 
     if removed_count:
         print(f"[뉴비 시스템] 30일 경과 뉴비 역할 {removed_count}명 해제 완료")
@@ -27008,6 +27044,24 @@ def _sec_role_report(action, uid, target_id, before, after):
     return '\n\n'.join(lines) if lines else None
 
 
+# 통계 채널 갱신 / 임시 음성 채널 관리에 대한 정상 자동화 DM만 제외한다.
+SECURITY_STATS_BOT_ID = 458276816071950337
+SECURITY_TEMPVOICE_BOT_ID = 762217899355013120
+
+
+def _sec_ignore_automatic_channel_action(action, uid, target_id, before, after):
+    # 보호 로그 채널의 변경·삭제 및 권한 변경은 예외 없이 기존 감시를 유지한다.
+    if target_id is None or target_id in SECURITY_CHANNEL_IDS:
+        return False
+    if uid == SECURITY_STATS_BOT_ID and action == 'channel_update':
+        changed = {key for key in before.keys() | after.keys()
+                   if key not in before or key not in after or before[key] != after[key]}
+        return changed == {'name'}
+    if uid == SECURITY_TEMPVOICE_BOT_ID and action in {'channel_update', 'channel_delete'}:
+        return True
+    return False
+
+
 @bot.listen('on_audit_log_entry_create')
 async def _security_audit(entry):
     if entry.guild.id != GUILD_ID or entry.id in _sec_seen_audits:
@@ -27025,6 +27079,8 @@ async def _security_audit(entry):
     target_id = getattr(entry.target, 'id', None)
     target = entry.target
     before, after = _sec_diff(entry.before), _sec_diff(entry.after)
+    if _sec_ignore_automatic_channel_action(action, uid, target_id, before, after):
+        return
     role_report = _sec_role_report(action, uid, target_id, before, after) if action in _SEC_ROLE_ACTIONS else None
     change_text = role_report if action in _SEC_ROLE_ACTIONS else _sec_change_text(before, after)
     summary = (f'**행위:** {_SEC_ACTION_NAMES.get(action, "기타 보안 변경")}\n**실행자:** {label}\n'
