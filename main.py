@@ -26280,9 +26280,7 @@ def _sec_capture_command(message):
     # 봇의 공개 응답: 최신 interaction_metadata는 실행자는 제공하지만 명령어명은 없을 수 있음.
     if message.author.id == SECURITY_BOT_ID:
         return
-    meta = getattr(message, 'interaction_metadata', None)
-    legacy = getattr(message, 'interaction', None)  # 구버전/명령어명 보조 정보
-    interaction = meta or legacy
+    interaction = getattr(message, 'interaction_metadata', None)
     texts = [message.content or '']
     for embed in message.embeds:
         texts.extend(str(v or '') for v in (embed.title, embed.description))
@@ -26295,7 +26293,7 @@ def _sec_capture_command(message):
         who = _sec_hint_user(getattr(interaction, 'user', None))
         if not who:
             return
-        name = getattr(legacy, 'name', None) or getattr(meta, 'name', None)
+        name = getattr(interaction, 'name', None)
         if not _sec_command_name(name) and not success:
             return
         iid = getattr(interaction, 'id', None)
