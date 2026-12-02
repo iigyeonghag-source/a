@@ -26280,6 +26280,170 @@ _sec_locked = False
 _sec_allowed_mentions = discord.AllowedMentions.none()
 
 
+# 공개된 명령어 단서만 보호 채널에서 짧게 보관한다. DM/비공개 응답은 수집하지 않는다.
+SECURITY_COMMAND_WINDOW = 45
+SECURITY_RESPONSE_GRACE = 8
+_sec_command_hints = _sec_deque(maxlen=1024)
+_sec_purge_names = frozenset({'청소', '메시지삭제', '삭제', '일괄삭제', 'purge', 'clear', 'clean', 'cleanup', 'delete', 'prune', 'bulkdelete'})
+_sec_prefix_pattern = re.compile(r'^\s*(?P<prefix><@!?\d{17,20}>\s*|[!?.$%&~;,/\-]{1,3})(?P<name>[\w-]+)(?=\s|$)', re.IGNORECASE)
+_sec_success_pattern = re.compile(r'(?:\b(?:purged|deleted|cleared|removed)\s+(?:\*{0,2})\d+\s*(?:\*{0,2})\s*messages?\b|\b\d+\s*messages?\s+(?:were\s+)?(?:purged|deleted|cleared|removed)\b|\d+\s*(?:개(?:의)?\s*)?(?:메시지|메세지|채팅)\s*(?:를|을)?\s*(?:삭제|청소)(?:했|하였| 완료|되었습니다)|(?:메시지|메세지|채팅)\s*(?:를|을)?\s*\d+\s*개\s*(?:를|을)?\s*(?:삭제|청소)(?:했|하였| 완료|되었습니다))', re.IGNORECASE)
+_sec_reason_pattern = re.compile(r'(?:requested\s+by|invoked\s+by|executed\s+by|moderator(?:\s+id)?|user\s+id|실행자|요청자|명령어\s*실행자)\s*[:=]?\s*(?:<@!?)?(\d{17,20})(?:>)?(?!\d)', re.IGNORECASE)
+
+
+def _sec_command_name(value):
+    # 명령어명은 접두사를 제거하고 비교. 하위 명령어는 마지막 토큰도 검사.
+    parts = str(value or '').strip().lstrip('/').lower().split()
+    return next((p for p in reversed(parts) if p in _sec_purge_names), None)
+
+
+def _sec_hint_user(user):
+    if user is None or getattr(user, 'bot', False):
+        return None
+    uid = getattr(user, 'id', None)
+    if uid is None:
+        return None
+    return {'user_id': uid, 'user': str(getattr(user, 'display_name', None) or getattr(user, 'name', None) or user)}
+
+
+def _sec_add_hint(hint):
+    # 같은 응답의 생성/수정 이벤트를 중복 집계하지 않음. 새 정보는 이전 힌트를 대체.
+    for old in list(_sec_command_hints):
+        if old['message_id'] == hint['message_id']:
+            if old.get('interaction_id') and not hint.get('interaction_id'):
+                return
+            _sec_command_hints.remove(old)
+    _sec_command_hints.append(hint)
+
+
+def _sec_capture_command(message):
+    if not _sec_scope(message) or getattr(getattr(message, 'flags', None), 'ephemeral', False):
+        return
+    common = {'channel': message.channel.id, 'message_id': message.id,
+              'time': message.created_at, 'bot_id': None, 'kind': None,
+              'command': None, 'interaction_id': None}
+    if not message.author.bot:
+        match = _sec_prefix_pattern.match(message.content or '')
+        if not match or not _sec_command_name(match['name']):
+            return
+        who = _sec_hint_user(message.author)
+        if not who:
+            return
+        target = re.fullmatch(r'<@!?(\d{17,20})>\s*', match['prefix'])
+        _sec_add_hint(dict(common, **who, kind='prefix', command=match['prefix'] + match['name'],
+                           bot_id=int(target[1]) if target else None))
+        return
+    # 봇의 공개 응답: 최신 interaction_metadata는 실행자는 제공하지만 명령어명은 없을 수 있음.
+    if message.author.id == SECURITY_BOT_ID:
+        return
+    meta = getattr(message, 'interaction_metadata', None)
+    legacy = getattr(message, 'interaction', None)  # 구버전/명령어명 보조 정보
+    interaction = meta or legacy
+    texts = [message.content or '']
+    for embed in message.embeds:
+        texts.extend(str(v or '') for v in (embed.title, embed.description))
+        texts.extend(f'{f.name} {f.value}' for f in embed.fields)
+    success = bool(_sec_success_pattern.search('\n'.join(texts).replace('*', '').replace('`', '')))
+    if interaction is not None:
+        typ = getattr(getattr(interaction, 'type', None), 'name', None)
+        if typ != 'application_command':
+            return
+        who = _sec_hint_user(getattr(interaction, 'user', None))
+        if not who:
+            return
+        name = getattr(legacy, 'name', None) or getattr(meta, 'name', None)
+        if not _sec_command_name(name) and not success:
+            return
+        iid = getattr(interaction, 'id', None)
+        try:
+            started = discord.utils.snowflake_time(iid) if iid else message.created_at
+        except (TypeError, ValueError):
+            started = message.created_at
+        _sec_add_hint(dict(common, **who, kind='interaction', bot_id=message.author.id,
+                           command='/' + name if name else '명령어명 미제공 (삭제 결과 응답)',
+                           interaction_id=iid, invoked_at=started))
+        return
+    # 공개 답장이 명시적으로 청소 명령 메시지를 참조하는 경우에도 연결.
+    reference = getattr(message, 'reference', None)
+    ref_id = getattr(reference, 'message_id', None)
+    if not success or not ref_id:
+        return
+    for hint in reversed(_sec_command_hints):
+        if hint['kind'] == 'prefix' and hint['message_id'] == ref_id and hint['channel'] == message.channel.id and hint['bot_id'] in (None, message.author.id):
+            _sec_add_hint(dict(common, kind='prefix_reply', bot_id=message.author.id,
+                               user_id=hint['user_id'], user=hint['user'], command=hint['command'], invoked_at=hint['time']))
+            break
+
+
+def _sec_find_command_hints(event, candidates, confident, guild, hints=None):
+    # 감사 로그의 실행자가 사람으로 확인된 경우 다른 봇 명령어와 연결하지 않는다.
+    def is_bot(c):
+        member = guild.get_member(c['actor']) if guild and c.get('actor') else None
+        return bool(c.get('actor_bot') or getattr(member, 'bot', False))
+    bot_ids = {c['actor'] for c in candidates if is_bot(c)}
+    if confident and not bot_ids:
+        return []
+    # 여러 삭제자가 있으면 후보는 보여주되 확정하지 않는다.
+    found = []
+    for hint in list(_sec_command_hints if hints is None else hints):
+        if hint['channel'] != event['channel']:
+            continue
+        delta = (hint['time'] - event['time']).total_seconds()
+        if not -SECURITY_COMMAND_WINDOW <= delta <= SECURITY_RESPONSE_GRACE:
+            continue
+        invoked = hint.get('invoked_at', hint['time'])
+        if not -SECURITY_COMMAND_WINDOW <= (invoked - event['time']).total_seconds() <= 3:
+            continue
+        if hint['bot_id'] is not None and bot_ids and hint['bot_id'] not in bot_ids:
+            continue
+        if hint['kind'] == 'prefix':
+            if delta > 0 or not bot_ids:
+                continue
+        elif confident and hint['bot_id'] not in bot_ids:
+            continue
+        found.append(dict(hint))
+    # 감사 로그 사유에 명시적으로 기록된 사용자 ID만 후보로 포함 (봇 제공 문구, 검증되지 않음).
+    for c in candidates:
+        if not is_bot(c):
+            continue
+        for raw_id in set(_sec_reason_pattern.findall(c.get('reason') or '')):
+            uid = int(raw_id)
+            member = guild.get_member(uid) if guild else None
+            if member is None or getattr(member, 'bot', False):
+                continue
+            found.append(dict(_sec_hint_user(member), kind='audit_reason', bot_id=c['actor'],
+                              command='명령어명 미제공', time=event['time'], message_id=None, interaction_id=None))
+    # 동일 interaction의 여러 공개 응답은 한 단서로 표시. 서로 다른 유저는 절대 합치지 않음.
+    unique = {}
+    priority = {'interaction': 0, 'prefix_reply': 1, 'audit_reason': 2, 'prefix': 3}
+    for h in sorted(found, key=lambda h: priority[h['kind']]):
+        key = (h['user_id'], h['kind'], h.get('interaction_id') or h.get('message_id') or h.get('bot_id'))
+        unique.setdefault(key, h)
+    return list(unique.values())
+
+
+def _sec_command_report(hints, candidates, confident, guild):
+    if not hints:
+        return ('**명령어 실행자:** 확인 불가 (관련 공개 명령어 응답 또는 명시적 감사 사유 없음)'
+                if any(c.get('actor_bot') for c in candidates) or not confident else '')
+    ids = {h['user_id'] for h in hints}
+    result = ['**명령어 실행자 후보:** ' + ('한 명' if len(ids) == 1 else f'{len(ids)}명 (서로 다른 후보, 특정 불가)')]
+    labels = {'interaction': '공개 슬래시 명령어 응답의 실행자 정보', 'prefix_reply': '청소 명령에 대한 봇의 공개 답장',
+              'prefix': '같은 채널의 공개 접두사 명령어 (대상 봇/삭제 연결 미확정)', 'audit_reason': '봇이 기록한 감사 로그 사유 (자체 기재, 미검증)'}
+    for uid in sorted(ids):
+        items = [h for h in hints if h['user_id'] == uid]
+        result.append(f'- {items[0]["user"]} (유저 ID: {uid})')
+        seen = set()
+        for h in items:
+            b = guild.get_member(h['bot_id']) if guild and h.get('bot_id') else None
+            bot_label = f'{b.display_name if b else "봇"} (봇 ID: {h["bot_id"]})' if h.get('bot_id') else '대상 봇 미확인'
+            line = f'  · {labels[h["kind"]]} / {h["command"]} / {bot_label}'
+            if line not in seen:
+                result.append(line)
+                seen.add(line)
+    result.append('※ 명령어 실행 사실과 개별 삭제 사건의 인과관계는 별개이며 확정되지 않음.')
+    return '\n'.join(result)
+
+
 def _sec_open():
     global _sec_db, _sec_locked
     if _sec_db is None:
@@ -26408,7 +26572,9 @@ async def _sec_audit_snapshot(guild):
             uid, label = _sec_actor(entry)
             result[entry.id] = {'count': int(getattr(extra, 'count', 1) or 1), 'channel': channel_id,
                                 'author': None if bulk else getattr(entry.target, 'id', None),
-                                'bulk': bulk, 'actor': uid, 'label': label, 'time': entry.created_at}
+                                'bulk': bulk, 'actor': uid, 'label': label, 'time': entry.created_at,
+                                'actor_bot': bool(getattr(entry.user, 'bot', False) or getattr(guild.get_member(uid), 'bot', False)),
+                                'reason': entry.reason}
     return result
 
 
@@ -26420,6 +26586,10 @@ async def _security_message(message):
             _sec_store(message)
         except Exception:
             _sec_log.exception('보안 메시지 기록 실패')
+        try:
+            _sec_capture_command(message)
+        except Exception:
+            _sec_log.exception('공개 명령어 단서 처리 실패')
 
 
 @bot.listen('on_raw_message_edit')
@@ -26430,7 +26600,9 @@ async def _security_message_edit(payload):
         # 기존 메시지의 마지막 버전을 갱신. 삭제와 경합하면 이전 버전은 보존됨.
         channel = bot.get_channel(payload.channel_id)
         if channel is not None:
-            _sec_store(await channel.fetch_message(payload.message_id))
+            message = await channel.fetch_message(payload.message_id)
+            _sec_store(message)
+            _sec_capture_command(message)
     except discord.NotFound:
         pass
     except Exception:
@@ -26507,23 +26679,53 @@ def _sec_match(batch, current, previous):
 @tasks.loop(seconds=4)
 async def _security_delete_loop():
     global _sec_counts
-    if not _sec_ready or not _sec_pending:
+    if not _sec_ready:
+        return
+    if not _sec_pending:
+        cutoff = datetime.now(timezone.utc) - timedelta(seconds=SECURITY_COMMAND_WINDOW + SECURITY_RESPONSE_GRACE + 30)
+        for hint in list(_sec_command_hints):
+            if hint['time'] < cutoff:
+                _sec_command_hints.remove(hint)
         return
     batch = _sec_pending[:]
     del _sec_pending[:len(batch)]
-    # 감사 로그가 삭제 이벤트보다 늦게 도착할 수 있어 잠깐 더 기다림.
-    await asyncio.sleep(2)
+    # 감사 로그 반영 지연에 대비해 최대 4회 조회한다.
+    # 재조회 도중 기준점을 갱신하면 최초 조회에서 발견한 증가량이 사라지므로
+    # 배치 처리 종료 시에만 기준점을 갱신한다.
+    baseline = _sec_counts
+    current = None
+    matched = [(item, [], False) for item in batch]
+    lookup_error = None
     guild = bot.get_guild(GUILD_ID)
-    try:
-        if guild is None:
-            raise RuntimeError('서버 접근 불가')
-        current = await _sec_audit_snapshot(guild)
-        matched = _sec_match(batch, current, _sec_counts)
+    for delay in (2, 3, 5, 5):
+        await asyncio.sleep(delay)
+        # 대기 중 들어온 삭제도 같은 비교 구간에 포함한다.
+        batch.extend(_sec_pending)
+        _sec_pending.clear()
+        try:
+            if guild is None:
+                raise RuntimeError('서버 접근 불가')
+            current = await _sec_audit_snapshot(guild)
+            lookup_error = None
+            # 조회 도중 들어온 이벤트도 함께 비교한다.
+            batch.extend(_sec_pending)
+            _sec_pending.clear()
+            matched = _sec_match(batch, current, baseline)
+            if all(confident for _, _, confident in matched):
+                # 삭제 후 공개 응답이 늦게 도착할 수 있어 봇 삭제 건은 짧게 추가 대기.
+                has_bot = any(any(c.get('actor_bot') for c in cs) for _, cs, _ in matched)
+                if not has_bot or all((datetime.now(timezone.utc) - e['time']).total_seconds() >= SECURITY_RESPONSE_GRACE for e, _, _ in matched):
+                    break
+        except Exception as exc:
+            lookup_error = type(exc).__name__
+            _sec_log.warning('삭제 감사 로그 재조회 실패: %s', exc)
+            # 앞서 성공했던 조회의 후보도 보존한다.
+            matched = (_sec_match(batch, current, baseline) if current is not None
+                       else [(item, [], False) for item in batch])
+    if current is not None:
         _sec_counts = current
-    except Exception:
-        _sec_log.exception('삭제 감사 로그 조회 실패')
+    else:
         _sec_counts = None
-        matched = [(item, [], False) for item in batch]
     for event, candidates, confident in matched:
         if confident and candidates[0]['actor'] == SECURITY_OWNER_ID:
             continue
@@ -26534,11 +26736,22 @@ async def _security_delete_loop():
             actor = candidates[0]['label']
             evidence = '감사 로그와 삭제 건수·채널·작성자 일치 (개별 메시지 연결은 미확정)'
         elif candidates:
-            actor = '특정 불가'
-            evidence = '감사 로그 후보: ' + ', '.join(dict.fromkeys(c['label'] for c in candidates)) + ' / 기록을 하나로 연결할 수 없음'
+            labels = list(dict.fromkeys(c['label'] for c in candidates))
+            actor = ('후보: ' + labels[0]) if len(labels) == 1 else '복수 후보 (확정 불가)'
+            evidence = ('감사 로그 후보: ' + ', '.join(labels) +
+                        f' / 기록된 삭제 건수 변화: {sum(c["delta"] for c in candidates)}개. 개별 메시지와 일치 여부 미확정.')
         else:
-            actor = '미확인'
-            evidence = '삭제 실행자 기록 없음. 작성자가 직접 삭제했거나 감사 로그가 지연·누락되었을 수 있음.'
+            actor = '확인 불가'
+            if lookup_error is not None:
+                evidence = f'감사 로그 조회 오류 ({lookup_error}). 봇 권한 및 실행 로그 확인 필요.'
+            elif baseline is None:
+                evidence = '감사 로그 비교 기준 미확보 (시작/재연결 직후 또는 이전 조회 실패).'
+            elif not event['bulk'] and not records[0]['snapshot']:
+                evidence = '원본 작성자 정보 미확보 및 일치하는 감사 로그 없음.'
+            else:
+                evidence = '재조회 후에도 일치하는 감사 로그 없음. 작성자의 직접 삭제 또는 기록 지연·누락 가능.'
+        command_hints = _sec_find_command_hints(event, candidates, confident, guild)
+        command_report = _sec_command_report(command_hints, candidates, confident, guild)
         preview = []
         for index, record in enumerate(records, 1):
             snap = record['snapshot']
@@ -26572,11 +26785,12 @@ async def _security_delete_loop():
                 lines.append('원문 및 작성자: 삭제 전에 확보하지 못함')
             preview.append('\n'.join(lines))
         summary = (f'**행위:** {"메시지 일괄 삭제" if event["bulk"] else "메시지 삭제"}\n'
-                   f'**채널:** #{channel_name} (채널 ID: {event["channel"]})\n**삭제자:** {actor}\n'
+                   f'**채널:** #{channel_name} (채널 ID: {event["channel"]})\n**삭제 수행자:** {actor}\n'
+                   + (command_report + '\n' if command_report else '') +
                    f'**판별 근거:** {evidence}\n**삭제 감지 시각:** {_sec_time(event["time"])}\n'
                    f'**삭제 수:** {len(records)}개\n\n' + '\n\n'.join(preview))
         await _sec_dm('🚨 보호 채널 메시지 삭제 감지', summary,
-                      {'records': records, 'audit_candidates': candidates, 'detected_at': event['time'].isoformat(), 'attribution': 'estimated' if confident else 'unknown'})
+                      {'records': records, 'audit_candidates': candidates, 'command_hints': command_hints, 'detected_at': event['time'].isoformat(), 'attribution': 'estimated' if confident else 'unknown'})
 
 
 @_security_delete_loop.before_loop
@@ -26869,6 +27083,7 @@ async def _security_disconnect():
     global _sec_ready, _sec_counts
     _sec_ready = False
     _sec_counts = None
+    _sec_command_hints.clear()
 
 
 # 기존 명령어 체계는 유지. 비상 모드에서는 소유자만 새 명령 실행 가능.
@@ -26925,6 +27140,7 @@ async def security_status_command(interaction: discord.Interaction):
         channel = interaction.guild.get_channel(cid)
         perms = channel.permissions_for(me) if channel and me else None
         lines.append(f'#{getattr(channel, "name", "이름 미확보")} (채널 ID: {cid}): {"접근 가능" if perms and perms.view_channel and perms.read_message_history else "권한 확인 필요"}')
+    lines.append('공개 청소 명령어 단서 추적: 활성화 (보호 채널만)')
     lines.append(f'보호 역할: {len(SECURITY_ROLE_IDS)}개 (푸리나 자체 역할 변경 보고 제외)')
     for rid in sorted(SECURITY_ROLE_IDS):
         role = interaction.guild.get_role(rid)
