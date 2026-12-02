@@ -26630,8 +26630,6 @@ async def _security_ready_event():
         me = guild.me
         if me is None or not me.guild_permissions.view_audit_log:
             issues.append('감사 로그 보기 권한 없음')
-        if me and me.guild_permissions.administrator:
-            issues.append('푸리나에 관리자 권한이 있음: 토큰 유출 시 피해 범위가 큼')
         try:
             _sec_counts = await _sec_audit_snapshot(guild)
         except Exception:
