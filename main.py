@@ -129,14 +129,70 @@ def remove_poker_money(user_id, amount):
 
     save_data()
     
+def _atomic_write_main_json(path, payload):
+    # 같은 볼륨에서 임시 파일을 완성한 뒤 원자적으로 교체한다.
+    import tempfile
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=path.name + '.', suffix='.tmp', dir=path.parent)
+    try:
+        with os.fdopen(fd, 'w', encoding='utf-8') as f:
+            json.dump(payload, f, ensure_ascii=False, indent=4)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_name, path)
+    finally:
+        if os.path.exists(tmp_name):
+            os.unlink(tmp_name)
+
+
+def _read_main_json(path):
+    with open(path, 'r', encoding='utf-8') as f:
+        result = json.load(f)
+    if not isinstance(result, dict):
+        raise ValueError('data.json의 최상위 값이 객체가 아님')
+    return result
+
+
+def _load_main_json_with_recovery(path):
+    import shutil
+    path = Path(path)
+    try:
+        return _read_main_json(path)
+    except (ValueError, UnicodeError) as error:
+        backup_dir = path.parent / 'security_backups'
+        candidates = []
+        for candidate in sorted(backup_dir.glob('*_data.json'), reverse=True):
+            try:
+                recovered = _read_main_json(candidate)
+                if not all(isinstance(recovered.get(k), dict) for k in ('levels', 'poker_money', 'characters')):
+                    continue
+                candidates.append((candidate, recovered))
+                break
+            except (OSError, ValueError, UnicodeError):
+                continue
+        print(f'[데이터 오류] {path}: {error}', flush=True)
+        if not candidates:
+            raise RuntimeError('정상 백업을 찾지 못했습니다. 원본은 변경하지 않았습니다.') from error
+        candidate, recovered = candidates[0]
+        print(f'[복구 가능 백업] {candidate}', flush=True)
+        if os.getenv('FURINA_RESTORE_BACKUP', '').strip() != '1':
+            raise RuntimeError('원본 유지 중. 백업 시점으로 복구에 동의하는 경우에만 FURINA_RESTORE_BACKUP=1 설정.') from error
+        stamp = datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%S%fZ')
+        preserved = path.with_name(f'{path.name}.corrupt-{stamp}')
+        shutil.copy2(path, preserved)
+        _atomic_write_main_json(path, recovered)
+        print(f'[복구 완료] 백업: {candidate} / 손상 원본 보존: {preserved}', flush=True)
+        return recovered
+
+
 def load_data():
     global data, poker_money, poker_last_claim, favor, user_memory, characters, hunt_users, weapons, primogems, quests, achievements, character_pity, levels, checkin, warnings, warehouses, warehouse_last_tax, adventures, inventories, discovered_items, discovered_foods, relic_upgrades, shop_items, party_profiles, relic_discovery_stats, time_notice_sent
     
     os.makedirs(DATA_DIR, exist_ok=True)
 
     if os.path.exists(DATA_FILE):
-        with open(DATA_FILE, "r", encoding="utf-8") as f:
-            loaded = json.load(f)
+        loaded = _load_main_json_with_recovery(DATA_FILE)
         
         data["warehouses"] = loaded.get("warehouses", {})
         data["warehouse_last_tax"] = loaded.get("warehouse_last_tax", {})
@@ -276,8 +332,7 @@ def save_data():
         for uid, value in poker_last_claim.items()
     }
 
-    with open(DATA_FILE, "w", encoding="utf-8") as f:
-        json.dump(data, f, ensure_ascii=False, indent=4)
+    _atomic_write_main_json(DATA_FILE, data)
 
 poker_rooms = {}
 checkin = {}
@@ -27017,9 +27072,9 @@ async def _security_maintenance():
         # 기존 데이터 파일만 일일 백업; 토큰·환경변수·메시지 기록 DB는 복제하지 않음.
         if Path(DATA_FILE).is_file():
             path = SECURITY_BACKUPS / (datetime.now(timezone.utc).strftime('%Y-%m-%d') + '_data.json')
-            tmp = path.with_suffix('.tmp')
-            _sec_shutil.copyfile(DATA_FILE, tmp)
-            os.replace(tmp, path)
+            # 손상된 JSON으로 정상 백업을 덮어쓰지 않는다.
+            snapshot = _read_main_json(DATA_FILE)
+            _atomic_write_main_json(path, snapshot)
         for path in sorted(SECURITY_BACKUPS.glob('*_data.json'), reverse=True)[7:]:
             path.unlink(missing_ok=True)
     except Exception:
