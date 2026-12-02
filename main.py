@@ -26821,6 +26821,11 @@ async def _security_delete_loop():
         # REST 실패 시 기준점을 잃지 않되 실시간으로 이미 보고한 항목은 반영한다.
         _sec_counts = _sec_merge_delete_audits(baseline or {}, _sec_live_snapshot()) if baseline is not None else None
     for event, candidates, confident in matched:
+        try:
+            if event['records'] and all(_sec_control_success(r['id'], event['channel']) for r in event['records']):
+                continue  # 전용 명령어에서 직접 기록 및 보고함
+        except Exception:
+            _sec_log.exception('보호삭제 중복 확인 실패')
         if confident and candidates[0]['actor'] == SECURITY_OWNER_ID:
             continue
         channel = bot.get_channel(event['channel'])
@@ -27185,7 +27190,7 @@ async def _security_ready_event():
                 _sec_log.exception('보안 기록 초기화 실패')
         if issues:
             await _sec_dm('⚠️ 푸리나 보안 설정 점검', '\n'.join(issues))
-        print('[보안 V9] 감시 채널 4개 / REST + 실시간 삭제 감사 로그 감시')
+        print('[보안 V10] 감시 채널 4개 / REST + 실시간 감사 로그 / 전용 삭제 사전 기록')
 
 
 @bot.listen('on_disconnect')
@@ -27253,12 +27258,193 @@ async def security_status_command(interaction: discord.Interaction):
         lines.append(f'#{getattr(channel, "name", "이름 미확보")} (채널 ID: {cid}): {"접근 가능" if perms and perms.view_channel and perms.read_message_history else "권한 확인 필요"}')
     lines.append('삭제 감사 로그: REST + 실시간 이벤트')
     lines.append('공개 청소 명령어 단서 추적: 활성화 (보호 채널만)')
+    lines.append('전용 삭제 사전 기록: /보호삭제 · /보호삭제권한 · /보호권한점검')
     lines.append(f'보호 역할: {len(SECURITY_ROLE_IDS)}개 (푸리나 자체 역할 변경 보고 제외)')
     for rid in sorted(SECURITY_ROLE_IDS):
         role = interaction.guild.get_role(rid)
         lines.append(f'역할: {role.name if role else "찾을 수 없음"} (역할 ID: {rid})')
     sent = await _sec_dm('🛡️ 보안 DM 테스트', '\n'.join(lines))
     for part in _sec_chunks('\n'.join(lines) + f'\nDM 전송: {"성공" if sent else "실패"}', limit=1900):
+        await interaction.followup.send(part, ephemeral=True, allowed_mentions=_sec_allowed_mentions)
+
+
+# ============================================================
+# V10: 보호 채널 삭제 전 기록 (웹후크 감사 로그와 독립)
+# ============================================================
+_sec_control_lock = asyncio.Lock()
+
+
+def _sec_control_db():
+    db = _sec_open()
+    with db:
+        db.execute('CREATE TABLE IF NOT EXISTS controlled_deletes (message_id TEXT PRIMARY KEY, channel_id TEXT NOT NULL, actor_id TEXT NOT NULL, stamp REAL NOT NULL, status TEXT NOT NULL, body TEXT NOT NULL)')
+        db.execute('CREATE TABLE IF NOT EXISTS controlled_delete_users (user_id TEXT PRIMARY KEY)')
+        db.execute('DELETE FROM controlled_deletes WHERE stamp < ?', ((datetime.now(timezone.utc) - timedelta(days=SECURITY_RETENTION_DAYS)).timestamp(),))
+    return db
+
+
+def _sec_control_allowed(uid):
+    return uid == SECURITY_OWNER_ID or bool(_sec_control_db().execute('SELECT 1 FROM controlled_delete_users WHERE user_id=?', (str(uid),)).fetchone())
+
+
+def _sec_control_record(message, actor, reason):
+    snap = _sec_snapshot(message)
+    _sec_store(message)
+    db = _sec_control_db()
+    with db:
+        db.execute('INSERT OR REPLACE INTO controlled_deletes VALUES (?,?,?,?,?,?)',
+                   (str(message.id), str(message.channel.id), str(actor.id), datetime.now(timezone.utc).timestamp(), 'requested',
+                    json.dumps({'snapshot': snap, 'actor_name': str(actor), 'reason': reason}, ensure_ascii=False)))
+    return snap
+
+
+def _sec_control_status(mid, status):
+    db = _sec_control_db()
+    with db:
+        db.execute('UPDATE controlled_deletes SET status=? WHERE message_id=?', (status, str(mid)))
+
+
+def _sec_control_success(mid, channel_id):
+    row = _sec_control_db().execute('SELECT status FROM controlled_deletes WHERE message_id=? AND channel_id=?', (str(mid), str(channel_id))).fetchone()
+    return bool(row and row[0] == 'success')
+
+
+def _sec_control_body(snap):
+    lines = [f'메시지 ID: {snap["id"]}', f'작성자: {snap["author"]} ({"웹후크 ID" if snap.get("webhook_id") else "작성자 ID"}: {snap.get("webhook_id") or snap["author_id"]})',
+             f'작성 시각: {_sec_time(datetime.fromisoformat(snap["created_at"]))}']
+    if snap.get('content'):
+        lines.append('원문: ' + snap['content'])
+    for e in snap.get('embeds', []):
+        for key, label in [('title','제목'), ('description','본문'), ('url','링크')]:
+            if e.get(key): lines.append(f'{label}: {e[key]}')
+        if e.get('author', {}).get('name'): lines.append('작성자 표시: ' + e['author']['name'])
+        for f in e.get('fields', []): lines.append(f'{f.get("name", "항목")}: {f.get("value", "")}')
+        if e.get('footer', {}).get('text'): lines.append('하단 문구: ' + e['footer']['text'])
+        for key, label in [('image','이미지'), ('thumbnail','썸네일')]:
+            if e.get(key, {}).get('url'): lines.append(f'{label}: {e[key]["url"]}')
+    for a in snap.get('attachments', []): lines.append(f'첨부파일: {a["name"]} ({a["size"]}바이트, 첨부파일 ID: {a["id"]})')
+    for text in _sec_component_text(snap.get('components', [])): lines.append('구성 요소: ' + text)
+    for st in snap.get('stickers', []): lines.append(f'스티커: {st["name"]} (스티커 ID: {st["id"]})')
+    if not _sec_has_body(snap): lines.append('원문: Discord 응답에 내용 없음')
+    return '\n'.join(lines)
+
+
+def _sec_control_parse(raw, guild_id, channel_id):
+    # 숫자 ID 또는 해당 서버/채널의 메시지 링크. 삭제 범위를 명시적으로 제한.
+    ids = []
+    for part in re.split(r'[\s,]+', raw.strip()):
+        if not part: continue
+        link = re.fullmatch(r'https://(?:(?:canary|ptb)\.)?discord(?:app)?\.com/channels/(\d+)/(\d+)/(\d+)', part)
+        if link:
+            if int(link[1]) != guild_id or int(link[2]) != channel_id:
+                raise ValueError('선택한 서버·채널과 메시지 링크가 일치하지 않아.')
+            part = link[3]
+        if not re.fullmatch(r'\d{17,20}', part) or not 0 < int(part) < 2**64:
+            raise ValueError('메시지 ID 또는 디스코드 메시지 링크만 입력해 줘.')
+        if int(part) not in ids: ids.append(int(part))
+    if not 1 <= len(ids) <= 20:
+        raise ValueError('한 번에 메시지 1~20개를 지정할 수 있어.')
+    return ids
+
+
+@bot.tree.command(name='보호삭제권한', description='보호 채널 삭제 명령어 사용자를 추가하거나 제거 (소유자 전용)', guild=GUILD)
+async def security_control_access(interaction: discord.Interaction, 유저: discord.Member, 허용: bool):
+    if not await _sec_owner_check(interaction): return
+    if 유저.bot or 유저.id == SECURITY_OWNER_ID:
+        return await interaction.response.send_message('봇은 등록할 수 없고, 소유자는 기본 허용 상태야.', ephemeral=True)
+    db = _sec_control_db()
+    with db:
+        if 허용: db.execute('INSERT OR IGNORE INTO controlled_delete_users VALUES (?)', (str(유저.id),))
+        else: db.execute('DELETE FROM controlled_delete_users WHERE user_id=?', (str(유저.id),))
+    await interaction.response.send_message(f'{유저.display_name} (유저 ID: {유저.id})의 보호삭제 명령어 권한을 {"허용" if 허용 else "회수"}했어. 디스코드 역할 권한은 변경하지 않았어.', ephemeral=True, allowed_mentions=_sec_allowed_mentions)
+
+
+@bot.tree.command(name='보호삭제', description='보호 채널에서 삭제 전 실행자와 원문을 기록하고 지정 메시지를 삭제', guild=GUILD)
+async def security_control_delete(interaction: discord.Interaction, 채널: discord.TextChannel, 메시지: str, 사유: str):
+    if interaction.guild_id != GUILD_ID or not _sec_control_allowed(interaction.user.id) or (_sec_is_locked() and interaction.user.id != SECURITY_OWNER_ID):
+        return await interaction.response.send_message('보호삭제 권한이 없어.', ephemeral=True)
+    if 채널.id not in SECURITY_CHANNEL_IDS:
+        return await interaction.response.send_message('지정된 4개 보호 채널에서만 사용할 수 있어.', ephemeral=True)
+    if not 사유.strip() or len(사유) > 500:
+        return await interaction.response.send_message('삭제 사유를 1~500자로 입력해 줘.', ephemeral=True)
+    try:
+        ids = _sec_control_parse(메시지, GUILD_ID, 채널.id)
+    except ValueError as exc:
+        return await interaction.response.send_message(str(exc), ephemeral=True)
+    await interaction.response.defer(ephemeral=True)
+    async with _sec_control_lock:
+        # 대기 중 권한이 회수되거나 비상 잠금이 발생했는지도 확인.
+        member = interaction.guild.get_member(interaction.user.id)
+        me = interaction.guild.me
+        if not member or not _sec_control_allowed(member.id) or (_sec_is_locked() and member.id != SECURITY_OWNER_ID):
+            return await interaction.followup.send('권한이 변경되어 삭제를 중단했어.', ephemeral=True)
+        perms = 채널.permissions_for(member)
+        bot_perms = 채널.permissions_for(me) if me else None
+        if not (perms.view_channel and perms.read_message_history and bot_perms and bot_perms.view_channel and bot_perms.read_message_history and bot_perms.manage_messages):
+            return await interaction.followup.send('실행자 또는 푸리나의 채널 보기/기록 보기/메시지 관리 권한을 확인해 줘.', ephemeral=True)
+        successes, failures, reports = [], [], []
+        for mid in ids:
+            try:
+                if not _sec_control_allowed(member.id) or (_sec_is_locked() and member.id != SECURITY_OWNER_ID):
+                    failures.append(f'{mid}: 권한 변경으로 중단'); continue
+                msg = await 채널.fetch_message(mid)
+                if not _sec_control_allowed(member.id) or (_sec_is_locked() and member.id != SECURITY_OWNER_ID):
+                    failures.append(f'{mid}: 권한 변경으로 중단'); continue
+                fresh_perms = 채널.permissions_for(member)
+                if not (fresh_perms.view_channel and fresh_perms.read_message_history):
+                    failures.append(f'{mid}: 채널 접근 권한 변경으로 중단'); continue
+                snap = _sec_control_record(msg, member, 사유.strip())
+            except Exception as exc:
+                failures.append(f'{mid}: 원문 조회 또는 사전 기록 실패 ({type(exc).__name__})'); continue
+            try:
+                await msg.delete()
+            except discord.NotFound:
+                _sec_control_status(mid, 'not_found')
+                failures.append(f'{mid}: 이미 삭제됨 (실행자 확정 불가)'); continue
+            except Exception as exc:
+                _sec_control_status(mid, 'uncertain')
+                failures.append(f'{mid}: 삭제 성공 확인 불가 ({type(exc).__name__})'); continue
+            # API 성공 후에만 완료 처리. 감사 로그에 없는 웹후크도 요청자를 직접 기록.
+            try:
+                _sec_control_status(mid, 'success')
+            except Exception:
+                _sec_log.exception('보호삭제 완료 기록 실패')
+            successes.append(mid)
+            reports.append(f'삭제 완료 확인 시각: {_sec_time(datetime.now(timezone.utc))}\n' + _sec_control_body(snap))
+        header = (f'**채널:** #{채널.name} (채널 ID: {채널.id})\n**명령어 실행자:** {member.display_name} ({member}, 유저 ID: {member.id})\n'
+                  f'**삭제 수행:** 푸리나 / 전용 명령어에서 직접 확인\n**사유:** {사유.strip()}\n**삭제 완료:** {len(successes)}개\n**실패/미확정:** {len(failures)}개')
+        if member.id != SECURITY_OWNER_ID and (successes or failures):
+            await _sec_dm('🛡️ 보호삭제 명령어 실행 결과', header + '\n\n' + '\n\n'.join(reports + failures))
+        for part in _sec_chunks(header + ('\n' + '\n'.join(failures) if failures else ''), 1900):
+            await interaction.followup.send(part, ephemeral=True, allowed_mentions=_sec_allowed_mentions)
+
+
+@bot.tree.command(name='보호권한점검', description='보호 채널의 직접 삭제 가능 인원과 우회 권한 확인 (소유자 전용)', guild=GUILD)
+async def security_control_check(interaction: discord.Interaction):
+    if not await _sec_owner_check(interaction): return
+    await interaction.response.defer(ephemeral=True)
+    guild = interaction.guild
+    members = list(guild.members)
+    complete = guild.chunked
+    lines = [f'멤버 캐시: {len(members)}/{guild.member_count}명 ({"전체 확보" if complete else "일부만 확인"})', '권한은 변경하지 않았어. 소유자·푸리나는 목록에서 제외.']
+    db = _sec_control_db()
+    allowed = [r[0] for r in db.execute('SELECT user_id FROM controlled_delete_users ORDER BY user_id')]
+    lines.append('전용 명령 허용 유저: ' + (', '.join(f'{getattr(guild.get_member(int(uid)), "display_name", "이름 미확보")} ({uid})' for uid in allowed) if allowed else '소유자만'))
+    for cid in sorted(SECURITY_CHANNEL_IDS):
+        channel = guild.get_channel(cid)
+        lines.append(f'\n**#{getattr(channel, "name", "채널 없음")} ({cid})**')
+        if channel is None: continue
+        direct, change = [], []
+        for member in members:
+            if member.id in (SECURITY_OWNER_ID, SECURITY_BOT_ID): continue
+            p = channel.permissions_for(member)
+            label = f'{member.display_name} ({member.id}{", 봇" if member.bot else ""})'
+            if p.view_channel and p.manage_messages: direct.append(label + (' [관리자]' if p.administrator else ''))
+            if p.view_channel and (p.manage_channels or p.manage_roles or p.manage_webhooks): change.append(label)
+        lines.append('직접 타인 메시지 삭제 가능: ' + (', '.join(direct) if direct else '확인된 인원 없음'))
+        lines.append('채널·권한·웹후크 관리 가능: ' + (', '.join(change) if change else '확인된 인원 없음'))
+    lines.append('\n직접 삭제 방지: 채널에서 메시지 관리 거부, 관리자 권한은 서버에서 제거해야 적용. 역할별 허용/개인별 허용도 확인. 작성자 자신의 메시지/웹후크 토큰에 의한 삭제는 이 방법으로 완전히 막을 수 없음.')
+    for part in _sec_chunks('\n'.join(lines), 1900):
         await interaction.followup.send(part, ephemeral=True, allowed_mentions=_sec_allowed_mentions)
 
 
