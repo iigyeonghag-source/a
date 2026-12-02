@@ -6101,7 +6101,6 @@ async def favor_check(ctx):
 
 SERVER_ID = 1510681614919794868
 CHANNEL_ID = 1512642190302777415
-TIMEOUT_LOG_CHANNEL_ID = 1510693532208464052
 
 ROLE_MESSAGES = {
     "오타쿠": "🎉 축하해! {user} 너도 이제 {role}가 되었구나!",
@@ -6160,118 +6159,6 @@ async def on_member_update(before, after):
     if after.guild.id != SERVER_ID:
         return
 
-        # =========================
-    # 타임아웃 로그
-    # =========================
-    before_timeout = before.timed_out_until
-    after_timeout = after.timed_out_until
-
-    if before_timeout != after_timeout:
-        channel = after.guild.get_channel(TIMEOUT_LOG_CHANNEL_ID)
-
-        if channel:
-            audit = await find_timeout_audit(after.guild, after)
-
-            moderator = audit.user if audit else None
-            reason = audit.reason if audit and audit.reason else "사유 없음"
-
-            now = datetime.now(timezone.utc)
-
-            # 타임아웃이 새로 걸림
-            if after_timeout is not None:
-                duration = after_timeout - now
-
-                # =========================
-    # 타임아웃 로그
-    # =========================
-    before_timeout = before.timed_out_until
-    after_timeout = after.timed_out_until
-
-    if before_timeout != after_timeout:
-        channel = after.guild.get_channel(TIMEOUT_LOG_CHANNEL_ID)
-
-        if channel:
-            audit = await find_timeout_audit(after.guild, after)
-
-            moderator = audit.user if audit else None
-            reason = audit.reason if audit and audit.reason else "사유 없음"
-
-            now = datetime.now(timezone.utc)
-
-            # 타임아웃이 새로 걸림
-            if after_timeout is not None:
-                duration = after_timeout - now
-
-                embed = discord.Embed(
-                    title="⛔ 타임아웃 적용",
-                    color=discord.Color.orange()
-                )
-
-                embed.add_field(
-                    name="걸린 유저",
-                    value=f"{after.mention}\n`{after}` / `{after.id}`",
-                    inline=False
-                )
-
-                embed.add_field(
-                    name="처리한 관리자",
-                    value=moderator.mention if moderator else "알 수 없음",
-                    inline=False
-                )
-
-                embed.add_field(
-                    name="기간",
-                    value=format_duration(duration),
-                    inline=True
-                )
-
-                embed.add_field(
-                    name="해제 시간",
-                    value=f"<t:{int(after_timeout.timestamp())}:F>\n<t:{int(after_timeout.timestamp())}:R>",
-                    inline=True
-                )
-
-                embed.add_field(
-                    name="사유",
-                    value=reason,
-                    inline=False
-                )
-
-                embed.set_thumbnail(url=after.display_avatar.url)
-                embed.set_footer(text=f"User ID: {after.id}")
-
-                await channel.send(embed=embed)
-
-            # 타임아웃이 풀림
-            else:
-                embed = discord.Embed(
-                    title="✅ 타임아웃 해제",
-                    color=discord.Color.green()
-                )
-
-                embed.add_field(
-                    name="해제된 유저",
-                    value=f"{after.mention}\n`{after}` / `{after.id}`",
-                    inline=False
-                )
-
-                embed.add_field(
-                    name="처리한 관리자",
-                    value=moderator.mention if moderator else "알 수 없음",
-                    inline=False
-                )
-
-                embed.add_field(
-                    name="사유",
-                    value=reason,
-                    inline=False
-                )
-
-                embed.set_thumbnail(url=after.display_avatar.url)
-                embed.set_footer(text=f"User ID: {after.id}")
-
-                await channel.send(embed=embed)
-                
     before_roles = {r.id for r in before.roles}
     after_roles = {r.id for r in after.roles}
 
@@ -26257,7 +26144,7 @@ from collections import defaultdict as _sec_defaultdict, deque as _sec_deque
 
 SECURITY_OWNER_ID = 938023009246142525
 SECURITY_BOT_ID = 1508758890165309440
-SECURITY_CONTROL_CHANNEL_IDS = frozenset({1510693532208464052, 1520309389364428830,
+SECURITY_CONTROL_CHANNEL_IDS = frozenset({1520309389364428830,
                                           1510695415262089548, 1510898835956699167})
 # 스피끼 로그 채널은 DM 감시 대상에만 추가 (기존 삭제 명령 범위 유지).
 SECURITY_CHANNEL_IDS = SECURITY_CONTROL_CHANNEL_IDS | {1577598281801007145}
