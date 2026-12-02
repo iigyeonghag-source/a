@@ -42,6 +42,7 @@ intents = discord.Intents.default()
 intents.message_content = True
 intents.members = True
 intents.voice_states = True
+intents.moderation = True
 
 bot = commands.Bot(command_prefix="!", intents=intents)
 
@@ -11248,6 +11249,9 @@ class KickConfirmView(discord.ui.View):
 
     @discord.ui.button(label="추방하기", style=discord.ButtonStyle.danger)
     async def kick_button(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if _sec_is_locked() and interaction.user.id != SECURITY_OWNER_ID:
+            await interaction.response.send_message("보안 비상 모드로 추방이 잠겼어.", ephemeral=True)
+            return
         if not interaction.user.guild_permissions.kick_members:
             await interaction.response.send_message("❌ 추방 권한이 없어.", ephemeral=True)
             return
@@ -24654,6 +24658,10 @@ async def ticket_expire_channel(channel, record):
             print(f"[티켓 자동 삭제 취소] #{channel.name} ({key}) 추적 대상에서 제외됨")
             return
 
+        if _sec_is_locked():
+            print("[보안] 비상 모드: 티켓 자동 삭제 보류")
+            return
+
         # 기록을 디스크에 쓰고 삭제 의사를 데이터베이스에 기록한다.
         # 삭제 직후 봇이 재시작되어도 HTML 업로드를 복구할 수 있다.
         record["deletion_started"] = True
@@ -26238,5 +26246,489 @@ def install_music(bot,guild,data_dir='/data'):
 
 
 music_service = install_music(bot, GUILD, DATA_DIR)
+
+# ============================================================
+# 푸리나 서버 보안 감시 (discord.py >= 2.4)
+# ============================================================
+import sqlite3 as _sec_sqlite
+import logging as _sec_logging
+import shutil as _sec_shutil
+from collections import defaultdict as _sec_defaultdict, deque as _sec_deque
+
+SECURITY_OWNER_ID = 938023009246142525
+SECURITY_BOT_ID = 1508758890165309440
+SECURITY_CHANNEL_IDS = frozenset({1510693532208464052, 1520309389364428830,
+                                  1510695415262089548, 1510898835956699167})
+SECURITY_RETENTION_DAYS = 30
+SECURITY_HISTORY_LIMIT = 500  # 시작 시 각 채널에서 복구할 최근 메시지 최대 수
+SECURITY_DB = Path(DATA_DIR) / 'furina_security.sqlite3'
+SECURITY_BACKUPS = Path(DATA_DIR) / 'security_backups'
+_sec_log = _sec_logging.getLogger('furina.security')
+_sec_db = None
+_sec_pending = []
+_sec_counts = None
+_sec_init_lock = asyncio.Lock()
+_sec_recent_actions = _sec_deque()
+_sec_seen_audits = _sec_deque(maxlen=2048)
+_sec_ready = False
+_sec_locked = False
+_sec_allowed_mentions = discord.AllowedMentions.none()
+
+
+def _sec_open():
+    global _sec_db, _sec_locked
+    if _sec_db is None:
+        SECURITY_DB.parent.mkdir(parents=True, exist_ok=True)
+        db = _sec_sqlite.connect(str(SECURITY_DB))
+        db.execute('PRAGMA journal_mode=WAL')
+        db.execute('CREATE TABLE IF NOT EXISTS messages (id TEXT PRIMARY KEY, channel TEXT NOT NULL, stamp REAL NOT NULL, body TEXT NOT NULL)')
+        db.execute('CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)')
+        db.execute('CREATE TABLE IF NOT EXISTS alerts (id INTEGER PRIMARY KEY, stamp REAL NOT NULL, title TEXT NOT NULL, body TEXT NOT NULL)')
+        db.commit()
+        _sec_db = db
+        row = db.execute("SELECT value FROM settings WHERE key='locked'").fetchone()
+        _sec_locked = bool(row and row[0] == '1')
+    return _sec_db
+
+
+def _sec_set_locked(value):
+    global _sec_locked
+    db = _sec_open()
+    with db:
+        db.execute("INSERT OR REPLACE INTO settings VALUES ('locked', ?)", ('1' if value else '0',))
+    _sec_locked = value
+
+
+def _sec_is_locked():
+    if _sec_db is None:
+        _sec_open()
+    return _sec_locked
+
+
+def _sec_scope(message):
+    return bool(message.guild and message.guild.id == GUILD_ID and message.channel.id in SECURITY_CHANNEL_IDS)
+
+
+def _sec_snapshot(message):
+    return {
+        'id': str(message.id), 'channel_id': str(message.channel.id),
+        'channel_name': getattr(message.channel, 'name', '?'),
+        'author_id': str(message.author.id), 'author': str(message.author),
+        'author_bot': message.author.bot,
+        'created_at': message.created_at.isoformat(), 'content': message.content,
+        'embeds': [e.to_dict() for e in message.embeds],
+        'attachments': [{'name': a.filename, 'size': a.size, 'id': str(a.id)} for a in message.attachments],
+    }
+
+
+def _sec_store(message):
+    if not _sec_scope(message):
+        return
+    db = _sec_open()
+    stamp = message.created_at.timestamp()
+    with db:
+        db.execute('INSERT OR REPLACE INTO messages VALUES (?,?,?,?)',
+                   (str(message.id), str(message.channel.id), stamp, json.dumps(_sec_snapshot(message), ensure_ascii=False)))
+
+
+def _sec_get(message_id, cached=None):
+    if cached is not None and _sec_scope(cached):
+        return _sec_snapshot(cached)
+    row = _sec_open().execute('SELECT body FROM messages WHERE id=?', (str(message_id),)).fetchone()
+    return json.loads(row[0]) if row else None
+
+
+async def _sec_dm(title, summary, details=None):
+    # 본문 전체는 파일로, 핵심 정보는 DM 임베드로 제공. 멘션 호출 차단.
+    body = summary + ('\n\n' + json.dumps(details, ensure_ascii=False, indent=2, default=str) if details is not None else '')
+    try:
+        db = _sec_open()
+        with db:
+            db.execute('INSERT INTO alerts(stamp,title,body) VALUES (?,?,?)',
+                       (datetime.now(timezone.utc).timestamp(), title, body))
+    except Exception:
+        _sec_log.exception('보안 로그 저장 실패')
+    try:
+        user = bot.get_user(SECURITY_OWNER_ID) or await bot.fetch_user(SECURITY_OWNER_ID)
+        embed = discord.Embed(title=title[:256], description=summary[:3900], color=discord.Color.red(), timestamp=datetime.now(timezone.utc))
+        if details is not None or len(summary) > 3900:
+            # Discord 파일 제한을 넘는 극단적 일괄 삭제는 여러 DM으로 분할.
+            await user.send(embed=embed, allowed_mentions=_sec_allowed_mentions)
+            for idx, start in enumerate(range(0, len(body), 1_000_000), 1):
+                await user.send(file=discord.File(BytesIO(body[start:start+1_000_000].encode('utf-8')), filename=f'security_report_{idx}.txt'), allowed_mentions=_sec_allowed_mentions)
+        else:
+            await user.send(embed=embed, allowed_mentions=_sec_allowed_mentions)
+        return True
+    except discord.HTTPException as exc:
+        _sec_log.warning('보안 DM 전송 실패: %s', exc)
+        return False
+
+
+def _sec_time(dt):
+    return dt.astimezone(ZoneInfo('Asia/Seoul')).strftime('%Y-%m-%d %H:%M:%S KST')
+
+
+def _sec_actor(entry):
+    uid = getattr(entry, 'user_id', None) or getattr(entry.user, 'id', None)
+    return uid, (f'{entry.user or "알 수 없음"} (ID: {uid})' if uid else '확인 불가')
+
+
+async def _sec_audit_snapshot(guild):
+    # 단건 삭제 감사 로그는 대상 작성자 및 채널만, 일괄 삭제는 채널만 포함.
+    result = {}
+    for action in (discord.AuditLogAction.message_delete, discord.AuditLogAction.message_bulk_delete):
+        async for entry in guild.audit_logs(limit=100, action=action):
+            extra = entry.extra
+            bulk = action == discord.AuditLogAction.message_bulk_delete
+            channel_id = getattr(entry.target if bulk else getattr(extra, 'channel', None), 'id', None)
+            if channel_id not in SECURITY_CHANNEL_IDS:
+                continue
+            uid, label = _sec_actor(entry)
+            result[entry.id] = {'count': int(getattr(extra, 'count', 1) or 1), 'channel': channel_id,
+                                'author': None if bulk else getattr(entry.target, 'id', None),
+                                'bulk': bulk, 'actor': uid, 'label': label, 'time': entry.created_at}
+    return result
+
+
+@bot.listen('on_message')
+async def _security_message(message):
+    # 기존 on_message의 bot 작성자 조기 return과 무관한 별도 리스너.
+    if _sec_scope(message):
+        try:
+            _sec_store(message)
+        except Exception:
+            _sec_log.exception('보안 메시지 기록 실패')
+
+
+@bot.listen('on_raw_message_edit')
+async def _security_message_edit(payload):
+    if payload.guild_id != GUILD_ID or payload.channel_id not in SECURITY_CHANNEL_IDS:
+        return
+    try:
+        # 기존 메시지의 마지막 버전을 갱신. 삭제와 경합하면 이전 버전은 보존됨.
+        channel = bot.get_channel(payload.channel_id)
+        if channel is not None:
+            _sec_store(await channel.fetch_message(payload.message_id))
+    except discord.NotFound:
+        pass
+    except Exception:
+        _sec_log.exception('보안 메시지 수정 기록 실패')
+
+
+def _sec_queue(payload, ids, cached, bulk):
+    if payload.guild_id != GUILD_ID or payload.channel_id not in SECURITY_CHANNEL_IDS:
+        return
+    records = []
+    for mid in sorted(ids):
+        try:
+            snap = _sec_get(mid, cached.get(mid))
+        except Exception:
+            _sec_log.exception('삭제 원문 조회 실패')
+            snap = None
+        records.append({'id': mid, 'snapshot': snap})
+    _sec_pending.append({'channel': payload.channel_id, 'records': records, 'bulk': bulk,
+                         'time': datetime.now(timezone.utc)})
+
+
+@bot.listen('on_raw_message_delete')
+async def _security_message_delete(payload):
+    _sec_queue(payload, [payload.message_id], {payload.message_id: payload.cached_message}, False)
+
+
+@bot.listen('on_raw_bulk_message_delete')
+async def _security_bulk_delete(payload):
+    _sec_queue(payload, payload.message_ids, {m.id: m for m in payload.cached_messages}, True)
+
+
+def _sec_match(batch, current, previous):
+    # 삭제자 추정: 감사 로그 카운트 증가량 및 작성자/채널/일괄 여부 비교.
+    # Discord API가 메시지 ID를 주지 않으므로 단건 매칭도 확정이 아니다.
+    groups = _sec_defaultdict(list)
+    for item in batch:
+        if item['bulk']:
+            groups[(item['channel'], True, None)].append(item)
+        else:
+            snap = item['records'][0]['snapshot']
+            author = int(snap['author_id']) if snap and snap.get('author_id') else None
+            groups[(item['channel'], False, author)].append(item)
+    output = []
+    for (channel, bulk, author), events in groups.items():
+        n = sum(len(e['records']) for e in events)
+        first = min(e['time'] for e in events)
+        last = max(e['time'] for e in events)
+        candidates = []
+        for aid, info in current.items():
+            if info['channel'] != channel or info['bulk'] != bulk:
+                continue
+            if not bulk and author is not None and author != info['author']:
+                continue
+            if previous is not None and aid in previous:
+                delta = info['count'] - previous[aid]['count']
+                # 오래된 집계 항목도 count 증가가 있으면 후보. 시각은 개별 삭제 시각이 아님.
+                if delta <= 0:
+                    continue
+            else:
+                if not (first - timedelta(seconds=3) <= info['time'] <= last + timedelta(seconds=15)):
+                    continue
+                delta = info['count']
+            candidates.append(dict(info, delta=delta, audit_id=aid))
+        actors = {c['actor'] for c in candidates}
+        total = sum(c['delta'] for c in candidates)
+        # 작성자 미상 단건/초기 기준점 미확보/다중 후보는 소유자라도 알림을 숨기지 않는다.
+        matched = (previous is not None and len(actors) == 1 and None not in actors
+                   and total == n and (bulk or (author is not None and (channel, False, None) not in groups)))
+        for event in events:
+            output.append((event, candidates, matched))
+    return output
+
+
+@tasks.loop(seconds=4)
+async def _security_delete_loop():
+    global _sec_counts
+    if not _sec_ready or not _sec_pending:
+        return
+    batch = _sec_pending[:]
+    del _sec_pending[:len(batch)]
+    # 감사 로그가 삭제 이벤트보다 늦게 도착할 수 있어 잠깐 더 기다림.
+    await asyncio.sleep(2)
+    guild = bot.get_guild(GUILD_ID)
+    try:
+        if guild is None:
+            raise RuntimeError('서버 접근 불가')
+        current = await _sec_audit_snapshot(guild)
+        matched = _sec_match(batch, current, _sec_counts)
+        _sec_counts = current
+    except Exception:
+        _sec_log.exception('삭제 감사 로그 조회 실패')
+        _sec_counts = None
+        matched = [(item, [], False) for item in batch]
+    for event, candidates, confident in matched:
+        if confident and candidates[0]['actor'] == SECURITY_OWNER_ID:
+            continue
+        channel = bot.get_channel(event['channel'])
+        records = event['records']
+        channel_name = getattr(channel, 'name', None) or next((r['snapshot']['channel_name'] for r in records if r['snapshot']), '?')
+        if confident:
+            actor = candidates[0]['label'] + ' [감사 로그 기반 추정]'
+        elif candidates:
+            actor = '확정 불가 / 후보: ' + ', '.join(dict.fromkeys(c['label'] for c in candidates))
+        else:
+            actor = '확인 불가 (작성자 직접 삭제·감사 로그 지연·권한 부족 등)'
+        preview = []
+        for record in records[:8]:
+            snap = record['snapshot']
+            if snap:
+                txt = snap.get('content') or ' '.join(str(e.get('title','')) + ' ' + str(e.get('description','')) for e in snap.get('embeds', [])) or '(텍스트 없음)'
+                preview.append(f"ID `{record['id']}` / {snap['author']} ({snap['author_id']})\n{txt[:240]}")
+            else:
+                preview.append(f"ID `{record['id']}` / 원문 미확보")
+        summary = (f'**채널:** #{channel_name} (`{event["channel"]}`)\n**삭제자:** {actor}\n'
+                   f'**감지 시간:** {_sec_time(event["time"])}\n**삭제 수:** {len(records)}\n\n' + '\n\n'.join(preview))
+        await _sec_dm('🚨 보호 채널 메시지 삭제 감지', summary,
+                      {'records': records, 'audit_candidates': candidates, 'detected_at': event['time'].isoformat(), 'attribution': 'estimated' if confident else 'unknown'})
+
+
+@_security_delete_loop.before_loop
+async def _security_before_delete():
+    await bot.wait_until_ready()
+
+
+def _sec_diff(diff):
+    def clean(value):
+        if isinstance(value, dict):
+            return {str(k): clean(v) for k,v in value.items()}
+        if isinstance(value, (list, tuple)):
+            return [clean(v) for v in value]
+        if isinstance(value, (str, int, float, bool)) or value is None:
+            return value
+        if isinstance(value, discord.PermissionOverwrite):
+            allow, deny = value.pair()
+            return {'allow': allow.value, 'deny': deny.value}
+        if isinstance(value, discord.Permissions):
+            return value.value
+        if hasattr(value, 'id'):
+            return {'id': str(value.id), 'name': str(value)}
+        return str(value)
+    return {key: clean(value) for key, value in diff}
+
+
+_SEC_CHANNEL_ACTIONS = {'channel_delete', 'channel_update', 'overwrite_create', 'overwrite_update', 'overwrite_delete', 'thread_delete', 'thread_update'}
+_SEC_RISK_ACTIONS = {'kick', 'ban', 'role_delete', 'role_update', 'member_role_update', 'bot_add', 'guild_update', 'webhook_create', 'webhook_update', 'webhook_delete'}
+
+
+@bot.listen('on_audit_log_entry_create')
+async def _security_audit(entry):
+    if entry.guild.id != GUILD_ID or entry.id in _sec_seen_audits:
+        return
+    _sec_seen_audits.append(entry.id)
+    action = entry.action.name
+    if action not in _SEC_CHANNEL_ACTIONS | _SEC_RISK_ACTIONS:
+        return
+    uid, label = _sec_actor(entry)
+    if uid == SECURITY_OWNER_ID:
+        return
+    target_id = getattr(entry.target, 'id', None)
+    target = entry.target
+    before, after = _sec_diff(entry.before), _sec_diff(entry.after)
+    summary = (f'**행위:** {action}\n**실행자:** {label}\n**대상:** {target} (`{target_id}`)\n'
+               f'**감사 로그 시간:** {_sec_time(entry.created_at)}\n**사유:** {entry.reason or "기록 없음"}\n'
+               f'**이전:** {json.dumps(before, ensure_ascii=False)[:850]}\n**이후:** {json.dumps(after, ensure_ascii=False)[:850]}')
+    if action in _SEC_CHANNEL_ACTIONS or uid == SECURITY_BOT_ID or action in {'role_delete','role_update','member_role_update','bot_add','guild_update','webhook_create','webhook_update','webhook_delete'}:
+        await _sec_dm('🚨 서버 채널/보안 변경 감지', summary,
+                      {'audit_id': str(entry.id), 'before': before, 'after': after, 'target_id': target_id, 'actor_id': uid})
+    # 푸리나 계정의 파괴적 동작이 60초 동안 3회 이상이면 로컬 비상잠금.
+    # 티켓의 예정된 자동 삭제도 카운트될 수 있으므로 자동 처벌은 하지 않음.
+    if uid == SECURITY_BOT_ID and action in {'channel_delete','thread_delete','kick','ban','role_delete'}:
+        now = datetime.now(timezone.utc)
+        _sec_recent_actions.append(now)
+        while _sec_recent_actions and (now - _sec_recent_actions[0]).total_seconds() > 60:
+            _sec_recent_actions.popleft()
+        if len(_sec_recent_actions) >= 3 and not _sec_is_locked():
+            _sec_set_locked(True)
+            await _sec_dm('🛡️ 푸리나 비상 잠금 발동', '푸리나의 파괴적 관리 동작이 60초 내 3회 감지됨. 로컬 슬래시/접두사 명령어 및 일부 관리 동작을 잠갔어. 정상 일괄 처리일 수도 있으니 감사 로그를 확인해 줘. 토큰 유출이 의심되면 개발자 포털에서 즉시 재설정해야 해.')
+
+
+@tasks.loop(hours=24)
+async def _security_maintenance():
+    try:
+        db = _sec_open()
+        cutoff = (datetime.now(timezone.utc) - timedelta(days=SECURITY_RETENTION_DAYS)).timestamp()
+        with db:
+            db.execute('DELETE FROM messages WHERE stamp < ?', (cutoff,))
+            db.execute('DELETE FROM alerts WHERE stamp < ?', (cutoff,))
+        SECURITY_BACKUPS.mkdir(parents=True, exist_ok=True)
+        # 기존 데이터 파일만 일일 백업; 토큰·환경변수·메시지 기록 DB는 복제하지 않음.
+        if Path(DATA_FILE).is_file():
+            path = SECURITY_BACKUPS / (datetime.now(timezone.utc).strftime('%Y-%m-%d') + '_data.json')
+            tmp = path.with_suffix('.tmp')
+            _sec_shutil.copyfile(DATA_FILE, tmp)
+            os.replace(tmp, path)
+        for path in sorted(SECURITY_BACKUPS.glob('*_data.json'), reverse=True)[7:]:
+            path.unlink(missing_ok=True)
+    except Exception:
+        _sec_log.exception('보안 유지보수 실패')
+
+
+@_security_maintenance.before_loop
+async def _security_before_maintenance():
+    await bot.wait_until_ready()
+
+
+@bot.listen('on_ready')
+async def _security_ready_event():
+    global _sec_ready, _sec_counts
+    async with _sec_init_lock:
+        if _sec_ready:
+            return
+        guild = bot.get_guild(GUILD_ID)
+        if guild is None:
+            return
+        _sec_open()
+        issues = []
+        if bot.user.id != SECURITY_BOT_ID:
+            issues.append(f'실제 봇 ID {bot.user.id}가 설정값과 다름')
+        me = guild.me
+        if me is None or not me.guild_permissions.view_audit_log:
+            issues.append('감사 로그 보기 권한 없음')
+        if me and me.guild_permissions.administrator:
+            issues.append('푸리나에 관리자 권한이 있음: 토큰 유출 시 피해 범위가 큼')
+        try:
+            _sec_counts = await _sec_audit_snapshot(guild)
+        except Exception:
+            _sec_counts = None
+            issues.append('메시지 삭제 감사 로그 초기화 실패')
+        _sec_ready = True
+        if not _security_delete_loop.is_running():
+            _security_delete_loop.start()
+        if not _security_maintenance.is_running():
+            _security_maintenance.start()
+        for channel_id in SECURITY_CHANNEL_IDS:
+            channel = guild.get_channel(channel_id)
+            if channel is None or me is None or not hasattr(channel, 'history'):
+                issues.append(f'{channel_id}: 채널 접근 불가')
+                continue
+            perms = channel.permissions_for(me)
+            if not perms.view_channel or not perms.read_message_history:
+                issues.append(f'{channel_id}: 채널 보기/메시지 기록 보기 권한 부족')
+                continue
+            try:
+                async for message in channel.history(limit=SECURITY_HISTORY_LIMIT):
+                    if message.created_at < datetime.now(timezone.utc) - timedelta(days=SECURITY_RETENTION_DAYS):
+                        break
+                    # 실시간 수정 이벤트로 이미 확보된 최신 기록은 덮어쓰지 않는다.
+                    if _sec_get(message.id) is None:
+                        _sec_store(message)
+            except Exception:
+                issues.append(f'{channel_id}: 기존 메시지 복구 실패')
+                _sec_log.exception('보안 기록 초기화 실패')
+        if issues:
+            await _sec_dm('⚠️ 푸리나 보안 설정 점검', '\n'.join(issues))
+        print('[보안] 감시 채널 4개 / 감사 로그 초기화 완료')
+
+
+@bot.listen('on_disconnect')
+async def _security_disconnect():
+    global _sec_ready, _sec_counts
+    _sec_ready = False
+    _sec_counts = None
+
+
+# 기존 명령어 체계는 유지. 비상 모드에서는 소유자만 새 명령 실행 가능.
+_sec_previous_tree_check = bot.tree.interaction_check
+
+async def _security_tree_check(interaction):
+    if not await _sec_previous_tree_check(interaction):
+        return False
+    if interaction.guild_id == GUILD_ID and _sec_is_locked() and interaction.user.id != SECURITY_OWNER_ID:
+        if not interaction.response.is_done():
+            await interaction.response.send_message('🛡️ 보안 비상 모드로 명령어가 잠겼어.', ephemeral=True)
+        return False
+    return True
+
+bot.tree.interaction_check = _security_tree_check
+
+@bot.check
+async def _security_prefix_check(ctx):
+    return not (ctx.guild and ctx.guild.id == GUILD_ID and _sec_is_locked() and ctx.author.id != SECURITY_OWNER_ID)
+
+
+async def _sec_owner_check(interaction):
+    if interaction.guild_id != GUILD_ID or interaction.user.id != SECURITY_OWNER_ID:
+        await interaction.response.send_message('서버 소유자 전용 보안 명령어야.', ephemeral=True)
+        return False
+    return True
+
+
+@bot.tree.command(name='보안잠금', description='푸리나 로컬 명령어 비상 잠금 (소유자 전용)', guild=GUILD)
+async def security_lock_command(interaction: discord.Interaction):
+    if not await _sec_owner_check(interaction):
+        return
+    _sec_set_locked(True)
+    await interaction.response.send_message('🛡️ 비상 잠금 활성화. 토큰 유출 방어는 별도 토큰 재설정이 필요해.', ephemeral=True)
+
+
+@bot.tree.command(name='보안해제', description='푸리나 비상 잠금 해제 (소유자 전용)', guild=GUILD)
+async def security_unlock_command(interaction: discord.Interaction):
+    if not await _sec_owner_check(interaction):
+        return
+    _sec_set_locked(False)
+    _sec_recent_actions.clear()
+    await interaction.response.send_message('✅ 비상 잠금 해제.', ephemeral=True)
+
+
+@bot.tree.command(name='보안상태', description='보안 상태 및 DM 전송 테스트 (소유자 전용)', guild=GUILD)
+async def security_status_command(interaction: discord.Interaction):
+    if not await _sec_owner_check(interaction):
+        return
+    await interaction.response.defer(ephemeral=True)
+    me = interaction.guild.me
+    lines = [f'비상 잠금: {_sec_is_locked()}', f'감사 로그 보기: {bool(me and me.guild_permissions.view_audit_log)}', f'감사 로그 기준점: {_sec_counts is not None}', f'기록 보존: {SECURITY_RETENTION_DAYS}일']
+    for cid in sorted(SECURITY_CHANNEL_IDS):
+        channel = interaction.guild.get_channel(cid)
+        perms = channel.permissions_for(me) if channel and me else None
+        lines.append(f'{cid}: {"접근 가능" if perms and perms.view_channel and perms.read_message_history else "권한 확인 필요"}')
+    sent = await _sec_dm('🛡️ 보안 DM 테스트', '\n'.join(lines))
+    await interaction.followup.send('\n'.join(lines) + f'\nDM 전송: {"성공" if sent else "실패"}', ephemeral=True)
+
 
 bot.run(TOKEN)
