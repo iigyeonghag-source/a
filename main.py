@@ -26535,7 +26535,7 @@ def _sec_chunks(text, limit=3800):
     yield text or '(내용 없음)'
 
 
-async def _sec_dm(title, summary, details=None):
+async def _sec_dm(title, summary, details=None, *, send_dm=True):
     # 구조화 데이터는 내부 DB에만 보관. DM에는 읽을 수 있는 본문만 전송.
     body = summary + ('\n\n' + json.dumps(details, ensure_ascii=False, indent=2, default=str) if details is not None else '')
     try:
@@ -26545,6 +26545,10 @@ async def _sec_dm(title, summary, details=None):
                        (datetime.now(timezone.utc).timestamp(), title, body))
     except Exception:
         _sec_log.exception('보안 로그 저장 실패')
+        if not send_dm:
+            return False
+    if not send_dm:
+        return True
     try:
         user = bot.get_user(SECURITY_OWNER_ID) or await bot.fetch_user(SECURITY_OWNER_ID)
         parts = list(_sec_chunks(summary))
@@ -27048,6 +27052,44 @@ def _sec_role_report(action, uid, target_id, before, after):
 SECURITY_STATS_BOT_ID = 458276816071950337
 SECURITY_TEMPVOICE_BOT_ID = 762217899355013120
 SECURITY_WEBHOOK_CREATE_BOT_ID = 1410446910895947826
+SECURITY_SOL_BOT_ID = 1211311965817938020
+SECURITY_PRISONER_ROLE_ID = 1510695415656218863
+SECURITY_SOL_NEW_CHANNEL_SECONDS = 10
+
+
+def _sec_sol_prisoner_dm_only(entry, action, uid, target_id, before, after):
+    # 신규 채널에 죄수 역할의 정해진 거부 권한을 처음 추가하는 경우에만 DM 생략.
+    # 감사 기록은 저장하고, 기존 채널/다른 권한/보호 채널은 예외 없이 감시한다.
+    if (uid != SECURITY_SOL_BOT_ID or action != 'overwrite_create'
+            or not isinstance(target_id, int) or target_id <= 0
+            or target_id in SECURITY_CHANNEL_IDS):
+        return False
+    subject = getattr(entry, 'extra', None)
+    if getattr(subject, 'id', None) != SECURITY_PRISONER_ROLE_ID:
+        return False
+    if not isinstance(subject, discord.Role) and entry.guild.get_role(SECURITY_PRISONER_ROLE_ID) is None:
+        return False
+    if 'id' in after and str(after['id']) != str(SECURITY_PRISONER_ROLE_ID):
+        return False
+    # 신규 권한 추가 이외의 변경값이 끼어 있거나 권한 정보가 불완전하면 알림 유지.
+    if (set(before) - {'id', 'type', 'allow', 'deny'}
+            or set(after) - {'id', 'type', 'allow', 'deny'}
+            or any(before.get(key) not in (None, 0) for key in ('allow', 'deny'))
+            or type(after.get('allow')) is not int or after['allow'] != 0
+            or type(after.get('deny')) is not int):
+        return False
+    expected_deny = discord.Permissions(
+        add_reactions=True, view_channel=True, send_messages=True,
+        read_message_history=True, connect=True, speak=True,
+    ).value
+    if after['deny'] != expected_deny:
+        return False
+    # Discord 채널 ID 자체의 생성 시각과 감사 로그 시각 비교 (캐시/재시작에 무관).
+    try:
+        age = (entry.created_at - discord.utils.snowflake_time(target_id)).total_seconds()
+    except (AttributeError, TypeError, ValueError, OverflowError):
+        return False
+    return 0 <= age <= SECURITY_SOL_NEW_CHANNEL_SECONDS
 
 
 def _sec_ignore_automatic_channel_action(action, uid, target_id, before, after):
@@ -27109,8 +27151,12 @@ async def _security_audit(entry):
                      action in _SEC_CHANNEL_ACTIONS or uid == SECURITY_BOT_ID or
                      action in {'bot_add','guild_update','webhook_create','webhook_update','webhook_delete'})
     if should_report:
-        await _sec_dm('🚨 서버 채널/보안 변경 감지', summary,
-                      {'audit_id': str(entry.id), 'before': before, 'after': after, 'target_id': target_id, 'actor_id': uid})
+        quiet_sol = _sec_sol_prisoner_dm_only(entry, action, uid, target_id, before, after)
+        details = {'audit_id': str(entry.id), 'before': before, 'after': after,
+                   'target_id': target_id, 'actor_id': uid}
+        if quiet_sol:
+            details['dm_suppressed_reason'] = '솔이 봇의 신규 채널 죄수 역할 기본 제한 적용'
+        await _sec_dm('🚨 서버 채널/보안 변경 감지', summary, details, send_dm=not quiet_sol)
     # 푸리나 계정의 파괴적 동작이 60초 동안 3회 이상이면 로컬 비상잠금.
     # 티켓의 예정된 자동 삭제도 카운트될 수 있으므로 자동 처벌은 하지 않음.
     if uid == SECURITY_BOT_ID and action in {'channel_delete','kick','ban','role_delete'}:
