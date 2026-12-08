@@ -27044,12 +27044,16 @@ def _sec_role_report(action, uid, target_id, before, after):
     return '\n\n'.join(lines) if lines else None
 
 
-# 통계 채널 갱신 / 임시 음성 채널 관리에 대한 정상 자동화 DM만 제외한다.
+# 통계 채널 갱신 / 임시 음성 채널 관리 / 지정 봇의 웹후크 생성에 대한 자동화 DM만 제외한다.
 SECURITY_STATS_BOT_ID = 458276816071950337
 SECURITY_TEMPVOICE_BOT_ID = 762217899355013120
+SECURITY_WEBHOOK_CREATE_BOT_ID = 1410446910895947826
 
 
 def _sec_ignore_automatic_channel_action(action, uid, target_id, before, after):
+    # 지정 봇의 웹후크 생성만 제외. 웹후크 수정·삭제는 기존대로 감시한다.
+    if uid == SECURITY_WEBHOOK_CREATE_BOT_ID and action == 'webhook_create':
+        return True
     # 보호 로그 채널의 변경·삭제 및 권한 변경은 예외 없이 기존 감시를 유지한다.
     if target_id is None or target_id in SECURITY_CHANNEL_IDS:
         return False
@@ -27057,7 +27061,12 @@ def _sec_ignore_automatic_channel_action(action, uid, target_id, before, after):
         changed = {key for key in before.keys() | after.keys()
                    if key not in before or key not in after or before[key] != after[key]}
         return changed == {'name'}
-    if uid == SECURITY_TEMPVOICE_BOT_ID and action in {'channel_update', 'channel_delete'}:
+    # 임시 채널 봇이 직접 수행한 채널 관리 및 개별 권한 설정만 제외한다.
+    # 사람이나 다른 봇이 실행한 권한 변경은 계속 감시한다.
+    if uid == SECURITY_TEMPVOICE_BOT_ID and action in {
+        'channel_create', 'channel_update', 'channel_delete',
+        'overwrite_create', 'overwrite_update', 'overwrite_delete',
+    }:
         return True
     return False
 
