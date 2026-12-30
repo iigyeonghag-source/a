@@ -416,13 +416,18 @@ def clean_level_nickname(name):
     return re.sub(r"\s*\[Lv\.\d+\]$", "", name)
 
 
-async def update_level_nickname(member):
+async def update_level_nickname(member, *, joining=False):
     if member.bot:
         return
 
-    info = get_level_data(member.id)
     base_name = clean_level_nickname(member.display_name)
-    new_name = f"{base_name} [Lv.{info['level']}]"
+    # 입장 시에만 태그를 새로 붙이고, 평소에는 남아 있는 태그만 갱신한다.
+    if not joining and base_name == member.display_name:
+        return
+
+    info = get_level_data(member.id)
+    suffix = f" [Lv.{info['level']}]"
+    new_name = base_name[:32 - len(suffix)].rstrip() + suffix
 
     if member.display_name == new_name:
         return
@@ -10799,43 +10804,9 @@ async def level_check(interaction: discord.Interaction, member: discord.Member =
 
 @bot.tree.command(name="랭킹", description="서버 레벨 랭킹 TOP 10을 확인합니다.", guild=GUILD)
 async def level_ranking(interaction: discord.Interaction):
-    if not levels:
-        await interaction.response.send_message("아직 랭킹 데이터가 없어!")
-        return
-
-    ranking = sorted(
-        levels.items(),
-        key=lambda item: (
-            item[1].get("level", 1),
-            item[1].get("xp", 0)
-        ),
-        reverse=True
-    )
-
-    text = ""
-
-    for rank, (uid, info) in enumerate(ranking[:10], start=1):
-        member = interaction.guild.get_member(int(uid))
-
-        if member:
-            name = member.display_name
-        else:
-            name = f"알 수 없는 유저({uid})"
-
-        level = info.get("level", 1)
-        xp = info.get("xp", 0)
-
-        medal = "🥇" if rank == 1 else "🥈" if rank == 2 else "🥉" if rank == 3 else f"{rank}위"
-
-        text += f"{medal} **{name}** - Lv.{level} / {xp} XP\n"
-
-    embed = discord.Embed(
-        title="🏆 레벨 랭킹 TOP 10",
-        description=text,
-        color=discord.Color.gold()
-    )
-
-    await interaction.response.send_message(embed=embed)
+    await interaction.response.defer()
+    embed = await build_ranking_embed(interaction.guild, limit=10)
+    await interaction.followup.send(embed=embed)
 
 LEVEL_ROLE_CHANNEL_ID = 1512642190302777415
 
@@ -10899,32 +10870,49 @@ async def ranking_update_loop():
         # 예상 못 한 오류가 나도 루프 자체는 계속 살아있게 함
         print(f"랭킹 업데이트 오류: {e}")
         
-def build_ranking_embed(guild):
+async def build_ranking_embed(guild, limit=50):
+    # 캐시가 불완전하면 서버 명단을 한 번에 조회한다. 실패한 경우에만
+    # 캐시에 없는 유저를 탈퇴 확정 대신 이름 확인 불가로 처리한다.
+    complete = guild.chunked
+    members = {m.id: m for m in guild.members}
+    if not complete:
+        try:
+            members = {m.id: m async for m in guild.fetch_members(limit=None)}
+            complete = True
+        except Exception as exc:
+            print(f"랭킹 서버 명단 조회 실패: {exc}")
+
     ranking = sorted(
         levels.items(),
-        key=lambda item: (
-            item[1].get("level", 1),
-            item[1].get("xp", 0)
-        ),
+        key=lambda item: (item[1].get("level", 1), item[1].get("xp", 0)),
         reverse=True
     )
+    lines = []
+    for uid, info in ranking:
+        try:
+            member = members.get(int(uid))
+            if member is None and complete:
+                continue
+            if member is not None and member.bot:
+                continue
+            name = member.display_name if member else None
+        except Exception as exc:
+            print(f"랭킹 유저 확인 실패 ({uid}): {exc}")
+            name = None
 
-    text = ""
-
-    for rank, (uid, info) in enumerate(ranking[:50], start=1):
-        member = guild.get_member(int(uid))
-        name = member.display_name if member else f"알 수 없는 유저"
-
-        medal = "🥇" if rank == 1 else "🥈" if rank == 2 else "🥉" if rank == 3 else f"{rank}위"
-        text += f"{medal} **{name}** - Lv.{info.get('level', 1)} / {info.get('xp', 0)} XP\n"
-
-    if not text:
-        text = "아직 랭킹 데이터가 없어!"
+        rank = len(lines) + 1
+        medal = {1: "🥇", 2: "🥈", 3: "🥉"}.get(rank, f"{rank}위")
+        name = name or "알 수 없는 유저"
+        lines.append(f"{medal} **{name}** - Lv.{info.get('level', 1)} / {info.get('xp', 0)} XP")
+        if rank == limit:
+            break
 
     return discord.Embed(
-        title="🏆 실시간 레벨 랭킹 TOP 50",
-        description=text,
-        color=discord.Color.gold())
+        title="🏆 실시간 레벨 랭킹 TOP 50" if limit == 50 else "🏆 레벨 랭킹 TOP 10",
+        description="\n".join(lines) or "아직 랭킹 데이터가 없어!",
+        color=discord.Color.gold()
+    )
+
 
 async def cleanup_old_ranking_messages(channel, keep_message_id):
     """
@@ -10983,7 +10971,7 @@ async def update_ranking_message(guild):
         return
 
     async with ranking_message_lock:
-        embed = build_ranking_embed(guild)
+        embed = await build_ranking_embed(guild)
 
         message_id = data.get("ranking_message_id")
 
@@ -24258,11 +24246,36 @@ NEWBIE_WELCOME_MESSAGES = [
 ]
 
 
+async def refresh_membership_ranking(guild):
+    try:
+        await update_ranking_message(guild)
+    except Exception as exc:
+        # 기존 15초 주기 갱신에서 재시도한다.
+        print(f"입퇴장 랭킹 갱신 실패: {exc}")
+
+
+@bot.event
+async def on_member_remove(member: discord.Member):
+    if member.guild.id == GUILD_ID and not member.bot:
+        # 재입장에 필요한 레벨 데이터는 유지한다.
+        await refresh_membership_ranking(member.guild)
+
+
 @bot.event
 async def on_member_join(member: discord.Member):
     # 지정 서버에서만 작동하고 봇 계정은 제외한다.
     if member.guild.id != GUILD_ID or member.bot:
         return
+
+    try:
+        if str(member.id) not in levels:
+            get_level_data(member.id)
+            save_data()
+        await update_level_nickname(member, joining=True)
+    except Exception as exc:
+        print(f"입장 레벨 처리 실패 ({member.id}): {exc}")
+
+    await refresh_membership_ranking(member.guild)
 
     newbie_role = member.guild.get_role(NEWBIE_ROLE_ID)
 
